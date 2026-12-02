@@ -100,82 +100,74 @@ void peer_init(void) {
     g_peer_count = 0;
 }
 
+/* Once published, the socket is closed by its connection handler. */
+static void disconnect_locked(peer_t* p) {
+    if (p->sock != INVALID_NET_SOCKET) net_shutdown(p->sock);
+    p->connected = false;
+    p->sock = INVALID_NET_SOCKET;
+    p->public_key[0] = '\0';
+}
+
 void peer_cleanup(void) {
-    peer_disconnect_all();
     peer_lock();
-    peer_t* cur = g_peers;
-    while (cur) {
-        peer_t* tmp = cur;
-        cur = cur->next;
-        pthread_mutex_destroy(&tmp->lock);
-        if (tmp->sock != INVALID_NET_SOCKET) net_close(tmp->sock);
-        free(tmp);
+    while (g_peers) {
+        peer_t* p = g_peers;
+        g_peers = p->next;
+        disconnect_locked(p);
+        pthread_mutex_destroy(&p->lock);
+        free(p);
     }
-    g_peers = NULL;
     g_peer_count = 0;
     peer_unlock();
 }
 
-int peer_add(const char* node_id, const char* username, const char* addr, int port) {
-    if (!node_id || !addr) return -1;
+static peer_t* add_peer_locked(const char* node_id) {
+    peer_t* p = calloc(1, sizeof(*p));
+    if (!p) return NULL;
 
-    peer_lock();
-    if (peer_find(node_id)) { peer_unlock(); return 0; }
-    peer_unlock();
-
-    peer_t* p = (peer_t*)calloc(1, sizeof(peer_t));
     strncpy(p->node_id, node_id, UUID_STR_LEN);
-    p->node_id[UUID_STR_LEN] = '\0';
-    if (username) strncpy(p->username, username, MAX_USERNAME_LEN);
-    strncpy(p->addr, addr, INET6_ADDRSTRLEN - 1);
-    p->port = port;
     p->sock = INVALID_NET_SOCKET;
-    p->connected = false;
-    p->last_seen_ms = now_ms();
-    p->last_ping_ms = 0;
     pthread_mutex_init(&p->lock, NULL);
-
-    peer_lock();
     p->next = g_peers;
     g_peers = p;
     g_peer_count++;
+    return p;
+}
+
+int peer_add(const char* node_id, const char* username, const char* addr, int port) {
+    if (!node_id || !*node_id || !addr || !*addr || port < 1 || port > UINT16_MAX) return -1;
+
+    peer_lock();
+    peer_t* p = peer_find(node_id);
+    if (!p) p = add_peer_locked(node_id);
+    if (!p) { peer_unlock(); return -1; }
+
+    if (strcmp(p->addr, addr) != 0 || p->port != port) {
+        strncpy(p->addr, addr, sizeof(p->addr) - 1);
+        p->port = port;
+        p->last_connect_attempt_ms = 0;
+    }
+    if (username && !p->connected) strncpy(p->username, username, MAX_USERNAME_LEN);
     peer_unlock();
     return 0;
 }
 
-int peer_add_connection(const char* node_id, const char* username, net_socket_t sock, bool outgoing) {
+int peer_add_connection(const message_t* ident, net_socket_t sock, bool outgoing, bool preferred) {
     peer_lock();
-    peer_t* p = peer_find(node_id);
-    if (p) {
-        if (p->connected) {
-            net_close(sock);
-            peer_unlock();
-            return 0;
-        }
-        p->sock = sock;
-        p->connected = true;
-        p->outgoing = outgoing;
-        p->last_seen_ms = now_ms();
+    peer_t* p = peer_find(ident->sender_id);
+    if (!p) p = add_peer_locked(ident->sender_id);
+    if (!p || (p->connected && (!preferred || p->outgoing == outgoing))) {
         peer_unlock();
-        return 0;
+        return -1;
     }
-    peer_unlock();
 
-    p = (peer_t*)calloc(1, sizeof(peer_t));
-    strncpy(p->node_id, node_id, UUID_STR_LEN);
-    p->node_id[UUID_STR_LEN] = '\0';
-    if (username) strncpy(p->username, username, MAX_USERNAME_LEN);
+    if (p->connected) disconnect_locked(p);
+    strncpy(p->username, ident->sender_name, MAX_USERNAME_LEN);
+    strncpy(p->public_key, ident->public_key, BASE64_PK_LEN - 1);
     p->sock = sock;
     p->connected = true;
     p->outgoing = outgoing;
     p->last_seen_ms = now_ms();
-    p->last_ping_ms = 0;
-    pthread_mutex_init(&p->lock, NULL);
-
-    peer_lock();
-    p->next = g_peers;
-    g_peers = p;
-    g_peer_count++;
     peer_unlock();
     return 0;
 }
@@ -188,7 +180,7 @@ void peer_remove(int index) {
         if (i == index) {
             peer_t* tmp = *pp;
             *pp = tmp->next;
-            if (tmp->sock != INVALID_NET_SOCKET) net_close(tmp->sock);
+            disconnect_locked(tmp);
             pthread_mutex_destroy(&tmp->lock);
             free(tmp);
             g_peer_count--;
@@ -208,7 +200,7 @@ void peer_remove_by_id(const char* node_id) {
         if (strcmp((*pp)->node_id, node_id) == 0) {
             peer_t* tmp = *pp;
             *pp = tmp->next;
-            if (tmp->sock != INVALID_NET_SOCKET) net_close(tmp->sock);
+            disconnect_locked(tmp);
             pthread_mutex_destroy(&tmp->lock);
             free(tmp);
             g_peer_count--;
@@ -259,53 +251,31 @@ void peer_set_connected(const char* node_id, bool connected) {
     peer_unlock();
 }
 
-int peer_connect_to(const char* addr, int port) {
+net_socket_t peer_connect_to(const char* addr, int port) {
     net_conn_t conn;
-    if (net_tcp_connect(addr, (uint16_t)port, &conn, 5000) != 0) return -1;
-    int flag = 1;
-    setsockopt(conn.sock, IPPROTO_TCP, TCP_NODELAY, (const char*)&flag, sizeof(flag));
-    return (int)conn.sock;
+    if (net_tcp_connect(addr, (uint16_t)port, &conn, 5000) != 0) return INVALID_NET_SOCKET;
+    return conn.sock;
 }
 
 void peer_disconnect(int index) {
     peer_lock();
     peer_t* p = peer_get(index);
-    if (!p) { peer_unlock(); return; }
-    p->connected = false;
-    if (p->sock != INVALID_NET_SOCKET) {
-        net_close(p->sock);
-        p->sock = INVALID_NET_SOCKET;
-    }
+    if (p) disconnect_locked(p);
     peer_unlock();
 }
 
 void peer_disconnect_all(void) {
     peer_lock();
-    peer_t* cur = g_peers;
-    while (cur) {
-        cur->connected = false;
-        if (cur->sock != INVALID_NET_SOCKET) {
-            net_close(cur->sock);
-            cur->sock = INVALID_NET_SOCKET;
-        }
-        cur = cur->next;
-    }
+    for (peer_t* p = g_peers; p; p = p->next) disconnect_locked(p);
     peer_unlock();
 }
 
 void peer_check_timeouts(void) {
-    uint64_t now = now_ms();
     peer_lock();
-    peer_t* cur = g_peers;
-    while (cur) {
-        if (cur->connected && (now - cur->last_seen_ms) > PEER_TIMEOUT_MS) {
-            cur->connected = false;
-            if (cur->sock != INVALID_NET_SOCKET) {
-                net_close(cur->sock);
-                cur->sock = INVALID_NET_SOCKET;
-            }
-        }
-        cur = cur->next;
+    uint64_t now = now_ms();
+    for (peer_t* p = g_peers; p; p = p->next) {
+        if (p->connected && now >= p->last_seen_ms && now - p->last_seen_ms > PEER_TIMEOUT_MS)
+            disconnect_locked(p);
     }
     peer_unlock();
 }

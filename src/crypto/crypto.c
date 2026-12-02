@@ -15,6 +15,49 @@ identity_t g_identity;
 static const unsigned char* get_sk(void) { return g_identity.secret_key; }
 static const unsigned char* get_pk(void) { return g_identity.public_key; }
 
+static int decode_b64(const char* b64, unsigned char* bin, size_t bin_size,
+                      size_t* decoded_len) {
+    return sodium_base642bin(bin, bin_size, b64, strlen(b64), NULL,
+                             decoded_len, NULL, sodium_base64_VARIANT_ORIGINAL);
+}
+
+static int unseal_with_identity(unsigned char* plaintext,
+                                const unsigned char* sealed, size_t sealed_len) {
+    unsigned char curve_pk[crypto_box_PUBLICKEYBYTES];
+    unsigned char curve_sk[crypto_box_SECRETKEYBYTES];
+    if (!g_identity.loaded ||
+        crypto_sign_ed25519_pk_to_curve25519(curve_pk, get_pk()) != 0 ||
+        crypto_sign_ed25519_sk_to_curve25519(curve_sk, get_sk()) != 0) {
+        return -1;
+    }
+
+    int ret = crypto_box_seal_open(plaintext, sealed, sealed_len, curve_pk, curve_sk);
+    sodium_memzero(curve_sk, sizeof(curve_sk));
+    return ret;
+}
+
+static int decrypt_message(const char* ciphertext_b64, const char* nonce_b64,
+                           const unsigned char* key, char* plaintext, size_t pt_size) {
+    unsigned char nonce[crypto_aead_xchacha20poly1305_ietf_NPUBBYTES];
+    unsigned char ciphertext[MAX_PAYLOAD_LEN + crypto_aead_xchacha20poly1305_ietf_ABYTES];
+    size_t ctlen;
+    const size_t tag_size = crypto_aead_xchacha20poly1305_ietf_ABYTES;
+    if (crypto_b64_decode(nonce_b64, nonce, sizeof(nonce)) != 0 ||
+        decode_b64(ciphertext_b64, ciphertext, sizeof(ciphertext), &ctlen) != 0 ||
+        ctlen < tag_size || ctlen - tag_size >= pt_size) {
+        return -1;
+    }
+
+    unsigned long long ptlen;
+    if (crypto_aead_xchacha20poly1305_ietf_decrypt(
+            (unsigned char*)plaintext, &ptlen, NULL, ciphertext, ctlen,
+            NULL, 0, nonce, key) != 0) {
+        return -1;
+    }
+    plaintext[ptlen] = '\0';
+    return (int)ptlen;
+}
+
 int crypto_init(void) {
     if (sodium_init() < 0) return -1;
     memset(&g_identity, 0, sizeof(g_identity));
@@ -99,41 +142,17 @@ int crypto_decrypt_dm(const char* ciphertext_b64,
                        const char* nonce_b64,
                        const char* encrypted_key_b64,
                        char* out_plaintext, size_t pt_size) {
-    (void)pt_size;
     unsigned char session_key[crypto_aead_xchacha20poly1305_ietf_KEYBYTES];
-    unsigned char nonce[crypto_aead_xchacha20poly1305_ietf_NPUBBYTES];
-    unsigned char ciphertext[MAX_PAYLOAD_LEN + crypto_aead_xchacha20poly1305_ietf_ABYTES];
     unsigned char sealed[sizeof(session_key) + crypto_box_SEALBYTES];
-    unsigned long long ctlen;
-
-    if (crypto_b64_decode(nonce_b64, nonce, sizeof(nonce)) != 0) return -1;
-    if (crypto_b64_decode(ciphertext_b64, ciphertext, sizeof(ciphertext)) != 0) return -1;
     if (crypto_b64_decode(encrypted_key_b64, sealed, sizeof(sealed)) != 0) return -1;
 
-    unsigned char curve_sk[crypto_box_SECRETKEYBYTES];
-    if (crypto_sign_ed25519_sk_to_curve25519(curve_sk, get_sk()) != 0) return -1;
-
-    if (crypto_box_seal_open(session_key, sealed, sizeof(sealed),
-                             curve_sk, get_pk()) != 0) {
-        sodium_memzero(curve_sk, sizeof(curve_sk));
-        return -1;
-    }
-    sodium_memzero(curve_sk, sizeof(curve_sk));
-
-    ctlen = (strlen(ciphertext_b64) * 3) / 4;
-    if (ctlen > sizeof(ciphertext)) ctlen = sizeof(ciphertext);
-
-    unsigned long long ptlen;
-    if (crypto_aead_xchacha20poly1305_ietf_decrypt(
-            (unsigned char*)out_plaintext, &ptlen,
-            NULL, ciphertext, ctlen, NULL, 0, nonce, session_key) != 0) {
-        sodium_memzero(session_key, sizeof(session_key));
-        return -1;
+    int ret = unseal_with_identity(session_key, sealed, sizeof(sealed));
+    if (ret == 0) {
+        ret = decrypt_message(ciphertext_b64, nonce_b64, session_key, out_plaintext, pt_size);
     }
 
     sodium_memzero(session_key, sizeof(session_key));
-    if (ptlen < pt_size) out_plaintext[ptlen] = '\0';
-    return (int)ptlen;
+    return ret;
 }
 
 int crypto_encrypt_room_msg(const char* plaintext, size_t ptlen,
@@ -163,26 +182,7 @@ int crypto_decrypt_room_msg(const char* ciphertext_b64,
                              const char* nonce_b64,
                              const unsigned char* room_key,
                              char* out_plaintext, size_t pt_size) {
-    (void)pt_size;
-    unsigned char nonce[crypto_aead_xchacha20poly1305_ietf_NPUBBYTES];
-    unsigned char ciphertext[MAX_PAYLOAD_LEN + crypto_aead_xchacha20poly1305_ietf_ABYTES];
-    unsigned long long ctlen;
-
-    if (crypto_b64_decode(nonce_b64, nonce, sizeof(nonce)) != 0) return -1;
-    if (crypto_b64_decode(ciphertext_b64, ciphertext, sizeof(ciphertext)) != 0) return -1;
-
-    ctlen = (strlen(ciphertext_b64) * 3) / 4;
-    if (ctlen > sizeof(ciphertext)) ctlen = sizeof(ciphertext);
-
-    unsigned long long ptlen;
-    if (crypto_aead_xchacha20poly1305_ietf_decrypt(
-            (unsigned char*)out_plaintext, &ptlen,
-            NULL, ciphertext, ctlen, NULL, 0, nonce, room_key) != 0) {
-        return -1;
-    }
-
-    if (ptlen < pt_size) out_plaintext[ptlen] = '\0';
-    return (int)ptlen;
+    return decrypt_message(ciphertext_b64, nonce_b64, room_key, out_plaintext, pt_size);
 }
 
 int crypto_seal_room_key(const unsigned char* room_key,
@@ -206,14 +206,7 @@ int crypto_unseal_room_key(const char* sealed_b64, unsigned char* room_key) {
     unsigned char sealed[crypto_box_SEALBYTES + ROOM_KEY_LEN];
 
     if (crypto_b64_decode(sealed_b64, sealed, sizeof(sealed)) != 0) return -1;
-
-    unsigned char curve_sk[crypto_box_SECRETKEYBYTES];
-    if (crypto_sign_ed25519_sk_to_curve25519(curve_sk, get_sk()) != 0) return -1;
-
-    int ret = crypto_box_seal_open(room_key, sealed, sizeof(sealed),
-                                   curve_sk, get_pk());
-    sodium_memzero(curve_sk, sizeof(curve_sk));
-    return ret == 0 ? 0 : -1;
+    return unseal_with_identity(room_key, sealed, sizeof(sealed));
 }
 
 int crypto_generate_room_key(unsigned char* room_key) {
@@ -243,14 +236,13 @@ int crypto_seal_for_storage(const unsigned char* plaintext, size_t ptlen,
 int crypto_unseal_from_storage(const char* b64,
                                  unsigned char* plaintext, size_t pt_size,
                                  unsigned char* sealed_buf, size_t sealed_size) {
-    if (crypto_b64_decode(b64, sealed_buf, sealed_size) != 0) return -1;
-    unsigned char curve_sk[crypto_box_SECRETKEYBYTES];
-    if (crypto_sign_ed25519_sk_to_curve25519(curve_sk, get_sk()) != 0) return -1;
-    unsigned long long mlen = pt_size;
-    int ret = crypto_box_seal_open(plaintext, sealed_buf, sealed_size,
-                                   curve_sk, get_pk());
-    sodium_memzero(curve_sk, sizeof(curve_sk));
-    return ret == 0 ? (int)mlen : -1;
+    size_t sealed_len;
+    if (decode_b64(b64, sealed_buf, sealed_size, &sealed_len) != 0 ||
+        sealed_len < crypto_box_SEALBYTES ||
+        sealed_len - crypto_box_SEALBYTES != pt_size) {
+        return -1;
+    }
+    return unseal_with_identity(plaintext, sealed_buf, sealed_len) == 0 ? (int)pt_size : -1;
 }
 
 #else
@@ -304,10 +296,8 @@ void crypto_b64_encode(const unsigned char* bin, size_t binlen,
 
 int crypto_b64_decode(const char* b64, unsigned char* bin, size_t bin_size) {
 #ifdef HAVE_SODIUM
-    size_t outlen = 0;
-    return sodium_base642bin(bin, bin_size, b64, strlen(b64),
-                             NULL, &outlen, NULL,
-                             sodium_base64_VARIANT_ORIGINAL) == 0 ? 0 : -1;
+    size_t outlen;
+    return decode_b64(b64, bin, bin_size, &outlen) == 0 && outlen == bin_size ? 0 : -1;
 #else
     (void)b64; (void)bin; (void)bin_size;
     return -1;

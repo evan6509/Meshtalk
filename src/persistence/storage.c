@@ -1,19 +1,24 @@
 #include "storage.h"
 #include "../util/json.h"
+#include "../util/uuid.h"
 #include "../peer/peer.h"
 #include "../room/room.h"
 #include "../crypto/crypto.h"
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
 #ifdef _WIN32
 #include <direct.h>
+#include <io.h>
 #else
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 static char g_config_dir[512] = {0};
+static bool g_rooms_loaded_completely = true;
 
 static void get_config_path(char* buf, size_t size) {
     if (g_config_dir[0]) {
@@ -35,7 +40,7 @@ static void get_config_path(char* buf, size_t size) {
 
 static void ensure_dir(const char* path) {
 #ifdef _WIN32
-    mkdir(path);
+    _mkdir(path);
 #else
     mkdir(path, 0700);
 #endif
@@ -102,6 +107,7 @@ int storage_save_peers(void) {
     for (int i = 0; ; i++) {
         peer_t* p = peer_get(i);
         if (!p) break;
+        if (!p->addr[0] || !p->port) continue;
         fprintf(f, "%s %s %d\n", p->node_id, p->addr, p->port);
     }
     peer_unlock();
@@ -114,40 +120,24 @@ int storage_load_peers(void) {
     get_config_path(path, sizeof(path));
     strncat(path, "/peers.txt", sizeof(path) - strlen(path) - 1);
 
-    char buf[65536];
-    int n = read_file(path, buf, sizeof(buf));
-    if (n <= 0) return -1;
+    FILE* f = fopen(path, "r");
+    if (!f) return -1;
 
-    char* line = buf;
-    while (line && *line) {
-        while (*line == ' ' || *line == '\t' || *line == '\n' || *line == '\r') line++;
-        if (!*line) break;
-
-        char* space = strchr(line, ' ');
-        if (!space) break;
-        *space = '\0';
-        char* node_id = line;
-        line = space + 1;
-
-        space = strchr(line, ' ');
-        if (!space) break;
-        *space = '\0';
-        char* addr = line;
-        line = space + 1;
-
-        char* nl = strchr(line, '\n');
-        if (nl) *nl = '\0';
-        char* cr = strchr(line, '\r');
-        if (cr) *cr = '\0';
-
-        int port = atoi(line);
-        if (node_id[0] && addr[0] && port > 0) {
-            peer_add(node_id, NULL, addr, port);
-        }
-
-        line = nl ? nl + 1 : (cr ? cr + 1 : NULL);
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char node_id[UUID_STR_LEN + 1];
+        char addr[64];
+        char port_text[16];
+        if (sscanf(line, "%36s %63s %15s", node_id, addr, port_text) != 3 ||
+            !uuid_validate(node_id) || strlen(addr) >= INET6_ADDRSTRLEN) continue;
+        char* end;
+        long port = strtol(port_text, &end, 10);
+        if (*end == '\0' && port > 0 && port <= UINT16_MAX)
+            peer_add(node_id, NULL, addr, (int)port);
     }
-    return 0;
+    int result = ferror(f) ? -1 : 0;
+    fclose(f);
+    return result;
 }
 
 int storage_save_history(const char* room_name, const message_list_t* history) {
@@ -258,11 +248,11 @@ int storage_save_trusted_keys(void) {
 int storage_load_trusted_keys(void) {
     if (get_trusted_path() != 0) return -1;
 
+    g_trusted_count = 0;
     char buf[65536];
     int n = read_file(trusted_file, buf, sizeof(buf));
     if (n <= 0) return -1;
 
-    g_trusted_count = 0;
     char* line = buf;
     while (line && *line && g_trusted_count < MAX_TRUSTED_KEYS) {
         while (*line == ' ' || *line == '\t' || *line == '\n' || *line == '\r') line++;
@@ -292,6 +282,8 @@ int storage_load_trusted_keys(void) {
 }
 
 int storage_save_rooms(void) {
+    if (!g_rooms_loaded_completely) return -1;
+
     char dir[512];
     get_config_path(dir, sizeof(dir));
     ensure_dir(dir);
@@ -301,36 +293,76 @@ int storage_save_rooms(void) {
     FILE* f = fopen(path, "w");
     if (!f) return -1;
     fprintf(f, "[\n");
-
-    room_lock();
     int first = 1;
     for (int i = 0; i < room_count(); i++) {
         room_t* r = room_get(i);
         if (!r) continue;
 
+        char room_key_b64[256];
         if (r->is_encrypted) {
             unsigned char sealed_buf[256];
             size_t sealed_len = 0;
-            char room_key_b64[256];
             if (crypto_seal_for_storage(r->room_key, ROOM_KEY_LEN,
                                          sealed_buf, &sealed_len,
-                                         room_key_b64, sizeof(room_key_b64)) == 0) {
-                if (!first) fprintf(f, ",\n");
-                first = 0;
-                fprintf(f, "  {\"name\":\"%s\",\"encrypted\":true,\"room_key\":\"%s\"}",
-                        r->name, room_key_b64);
+                                         room_key_b64, sizeof(room_key_b64)) != 0) {
+                continue;
             }
-        } else {
-            if (!first) fprintf(f, ",\n");
-            first = 0;
-            fprintf(f, "  {\"name\":\"%s\",\"encrypted\":false}", r->name);
         }
+
+        char* name = json_escape(r->name);
+        if (!first) fprintf(f, ",\n");
+        first = 0;
+        fprintf(f, "  {\"name\":\"%s\",\"encrypted\":%s",
+                name, r->is_encrypted ? "true" : "false");
+        if (r->is_encrypted) fprintf(f, ",\"room_key\":\"%s\"", room_key_b64);
+        fputc('}', f);
+        free(name);
     }
-    room_unlock();
 
     fprintf(f, "\n]\n");
     fclose(f);
     return 0;
+}
+
+static int load_room(const char* json) {
+    char name[MAX_ROOM_LEN + 2];
+    if (json_parse_string(json, "name", name, sizeof(name)) != 0 ||
+        !name[0] || strlen(name) > MAX_ROOM_LEN) {
+        return -1;
+    }
+
+    bool encrypted;
+    if (json_parse_bool(json, "encrypted", &encrypted) != 0) {
+        int64_t value;
+        if (json_parse_int(json, "encrypted", &value) != 0) return -1;
+        encrypted = value != 0;
+    }
+    if (!encrypted) return room_create(name);
+
+    char room_key_b64[256];
+    unsigned char room_key[ROOM_KEY_LEN];
+    unsigned char sealed_buf[256];
+    if (json_parse_string(json, "room_key", room_key_b64, sizeof(room_key_b64)) != 0 ||
+        crypto_unseal_from_storage(room_key_b64, room_key, sizeof(room_key),
+                                   sealed_buf, sizeof(sealed_buf)) != ROOM_KEY_LEN ||
+        room_create(name) != 0) {
+        return -1;
+    }
+    return room_set_key(name, room_key);
+}
+
+static char* find_room_object_end(char* p) {
+    bool quoted = false;
+    for (; *p; p++) {
+        if (quoted && *p == '\\' && p[1]) {
+            p++;
+        } else if (*p == '"') {
+            quoted = !quoted;
+        } else if (!quoted && *p == '}') {
+            return p;
+        }
+    }
+    return NULL;
 }
 
 int storage_load_rooms(void) {
@@ -343,45 +375,56 @@ int storage_load_rooms(void) {
     int n = read_file(path, buf, sizeof(buf));
     if (n <= 0) return -1;
 
-    room_init();
+    /* Preserve the original file if a saved room or its key cannot be loaded. */
+    g_rooms_loaded_completely = false;
+    char* p = buf + strspn(buf, " \t\r\n");
+    if (*p != '[') return -1;
+    bool loaded_all = true;
+    for (p++; ; p++) {
+        p += strspn(p, " \t\r\n,");
+        if (*p == ']') break;
+        if (*p != '{') return -1;
+        char* end = find_room_object_end(p + 1);
+        if (!end) return -1;
 
-    const char* p = buf;
-    while (*p && *p != '[') p++;
-    if (!*p) return 0;
-
-    p++;
-    while (*p) {
-        while (*p && *p != '{') { if (*p == ']') return 0; p++; }
-        if (!*p || *p != '{') break;
-
-        char name[128] = {0};
-        int encrypted = 0;
-        char room_key_b64[256] = {0};
-
-        json_parse_string(p, "name", name, sizeof(name));
-        int64_t enc_val = 0;
-        json_parse_int(p, "encrypted", &enc_val);
-        encrypted = (int)enc_val;
-        json_parse_string(p, "room_key", room_key_b64, sizeof(room_key_b64));
-
-        if (encrypted && name[0]) {
-            room_create_encrypted(name);
-
-            if (room_key_b64[0]) {
-                unsigned char rk[ROOM_KEY_LEN];
-                unsigned char sealed_buf[256];
-                if (crypto_unseal_from_storage(room_key_b64, rk, sizeof(rk),
-                                                sealed_buf, sizeof(sealed_buf)) > 0) {
-                    room_set_key(name, rk);
-                }
-            }
-        } else if (name[0]) {
-            room_create(name);
-        }
-
-        while (*p && *p != '}') p++;
-        if (*p) p++;
+        char next = end[1];
+        end[1] = '\0';
+        if (load_room(p) != 0) loaded_all = false;
+        end[1] = next;
+        p = end;
     }
 
-    return 0;
+    g_rooms_loaded_completely = loaded_all;
+    return loaded_all ? 0 : -1;
+}
+
+int storage_wipe_all(void) {
+    char dir[512];
+    get_config_path(dir, sizeof(dir));
+
+    static const char* files[] = {
+        "/meshtalk.json",
+        "/peers.txt",
+        "/rooms.json",
+        "/identity.key",
+        "/identity.pub",
+        "/trusted_keys.txt"
+    };
+
+    int result = 0;
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        char path[640];
+        snprintf(path, sizeof(path), "%s%s", dir, files[i]);
+#ifdef _WIN32
+        int ret = _unlink(path);
+#else
+        int ret = unlink(path);
+#endif
+        if (ret != 0 && errno != ENOENT) {
+            result = -1;
+        } else if (strcmp(files[i], "/rooms.json") == 0) {
+            g_rooms_loaded_completely = true;
+        }
+    }
+    return result;
 }

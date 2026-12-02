@@ -88,16 +88,21 @@ static const char* json_find_key(const char* json, const char* key) {
     while (*p) {
         while (*p && *p != '"') p++;
         if (!*p) return NULL;
-        p++;
-
-        if (strncmp(p, key, klen) == 0 && p[klen] == '"') {
-            p += klen + 1;
-            while (*p && (*p == ' ' || *p == ':' || *p == '\t')) p++;
-            return p;
+        const char* start = ++p;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p++;
+            p++;
         }
-
-        while (*p && *p != '"') p++;
-        if (*p) p++;
+        if (!*p) return NULL;
+        size_t len = (size_t)(p - start);
+        p++;
+        if (len == klen && memcmp(start, key, klen) == 0) {
+            const char* colon = p + strspn(p, " \t\r\n");
+            if (*colon == ':') {
+                colon++;
+                return colon + strspn(colon, " \t\r\n");
+            }
+        }
     }
     return NULL;
 }
@@ -140,6 +145,20 @@ int json_parse_uint64(const char* json_str, const char* key, uint64_t* out) {
     if (!p || *p < '0' || *p > '9') return -1;
     *out = strtoull(p, NULL, 10);
     return 0;
+}
+
+int json_parse_bool(const char* json_str, const char* key, bool* out) {
+    const char* p = json_find_key(json_str, key);
+    if (!p) return -1;
+    if (strncmp(p, "true", 4) == 0 && strchr(",} \t\r\n", p[4])) {
+        *out = true;
+        return 0;
+    }
+    if (strncmp(p, "false", 5) == 0 && strchr(",} \t\r\n", p[5])) {
+        *out = false;
+        return 0;
+    }
+    return -1;
 }
 
 char* json_escape(const char* str) {

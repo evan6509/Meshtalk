@@ -25,13 +25,15 @@ typedef struct {
     int input_len;
 } tui_priv_t;
 
+static void redraw_input(tui_priv_t* p);
+
 static void tui_resize(tui_t* tui) {
     tui_priv_t* p = (tui_priv_t*)tui->priv;
     int maxy, maxx;
     getmaxyx(stdscr, maxy, maxx);
 
     p->user_width = 20;
-    p->input_row = maxy - 2;
+    p->input_row = maxy - 1;
     p->msg_rows = maxy - 3;
     p->user_rows = maxy - 3;
     p->input_col = 0;
@@ -44,10 +46,14 @@ static void tui_resize(tui_t* tui) {
     p->msg_win = newwin(p->msg_rows, maxx - p->user_width, 0, 0);
     p->user_win = newwin(p->user_rows, p->user_width, 0, maxx - p->user_width);
     p->input_win = newwin(1, maxx, p->input_row, 0);
-    p->status_win = newwin(1, maxx, maxy - 1, 0);
+    p->status_win = newwin(1, maxx, maxy - 2, 0);
 
     scrollok(p->msg_win, TRUE);
-    scrollok(p->user_win, TRUE);
+    leaveok(p->msg_win, TRUE);
+    leaveok(p->user_win, TRUE);
+    leaveok(p->status_win, TRUE);
+    keypad(p->input_win, TRUE);
+    nodelay(p->input_win, TRUE);
     wrefresh(p->msg_win);
     wrefresh(p->user_win);
     wrefresh(p->input_win);
@@ -67,9 +73,7 @@ int tui_init(tui_t* tui) {
     initscr();
     cbreak();
     noecho();
-    curs_set(0);
-    keypad(stdscr, TRUE);
-    nodelay(stdscr, TRUE);
+    curs_set(1);
 
     if (has_colors()) {
         start_color();
@@ -83,8 +87,10 @@ int tui_init(tui_t* tui) {
     wbkgd(p->status_win, A_REVERSE);
     mvwprintw(p->user_win, 0, 1, "Online Users");
     mvwprintw(p->status_win, 0, 0, " Meshtalk v1.0 | /help for commands ");
+    mvwprintw(p->input_win, 0, 0, "> ");
     wrefresh(p->status_win);
     wrefresh(p->user_win);
+    wrefresh(p->input_win);
 
     return 0;
 }
@@ -101,7 +107,10 @@ void tui_cleanup(tui_t* tui) {
     tui->priv = NULL;
 }
 
-void tui_draw(tui_t* tui) { (void)tui; }
+void tui_draw(tui_t* tui) {
+    if (!tui || !tui->priv) return;
+    redraw_input((tui_priv_t*)tui->priv);
+}
 
 void tui_add_message(tui_t* tui, const char* sender, const char* text) {
     if (!tui || !tui->priv) return;
@@ -133,17 +142,14 @@ void tui_set_status(tui_t* tui, const char* status) {
 void tui_update_users(tui_t* tui, const char* users, int num_users) {
     if (!tui || !tui->priv) return;
     tui_priv_t* p = (tui_priv_t*)tui->priv;
-    int maxy, maxx;
-    getmaxyx(stdscr, maxy, maxx);
-
     werase(p->user_win);
     box(p->user_win, 0, 0);
     mvwprintw(p->user_win, 0, 1, "Users (%d)", num_users);
 
     const char* cur = users;
     int row = 1;
-    while (cur && *cur && row < maxy - 2) {
-        mvwprintw(p->user_win, row, 1, "%s", cur);
+    while (cur && *cur && row < p->user_rows - 1) {
+        mvwprintw(p->user_win, row, 1, "%.*s", p->user_width - 2, cur);
         row++;
         cur = strchr(cur, '\0');
         if (cur) cur++;
@@ -152,12 +158,12 @@ void tui_update_users(tui_t* tui, const char* users, int num_users) {
 }
 
 static void redraw_input(tui_priv_t* p) {
-    int maxx;
-    getmaxyx(stdscr, maxx, maxx);
+    int visible = getmaxx(p->input_win) - 3;
+    if (visible < 0) visible = 0;
+    const char* text = p->input_buf;
+    if (p->input_len > visible) text += p->input_len - visible;
     werase(p->input_win);
-    mvwprintw(p->input_win, 0, 0, "> %s", p->input_buf);
-    wclrtoeol(p->input_win);
-    wmove(p->input_win, 0, (int)strlen(p->input_buf) + 2);
+    mvwprintw(p->input_win, 0, 0, "> %s", text);
     wrefresh(p->input_win);
 }
 
@@ -165,7 +171,7 @@ int tui_get_input(tui_t* tui, char* buf, size_t size) {
     if (!tui || !tui->priv) return -1;
     tui_priv_t* p = (tui_priv_t*)tui->priv;
 
-    int ch = getch();
+    int ch = wgetch(p->input_win);
     if (ch == ERR) return 0;
 
     if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {

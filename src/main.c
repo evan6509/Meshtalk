@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <pthread.h>
 
 static tui_t g_tui;
@@ -21,7 +22,10 @@ static char g_node_id[UUID_STR_LEN + 1];
 static char g_username[MAX_USERNAME_LEN + 1];
 static net_socket_t g_listen_sock = INVALID_NET_SOCKET;
 static net_socket_t g_udp_sock = INVALID_NET_SOCKET;
-static volatile bool g_running = false;
+static atomic_bool g_running;
+static volatile sig_atomic_t g_interrupted;
+static bool g_wipe_requested;
+static pthread_mutex_t g_username_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_listener_thread;
 static pthread_t g_connector_thread;
 
@@ -34,10 +38,12 @@ typedef struct msg_event_s {
 static msg_event_t* g_event_head = NULL;
 static msg_event_t* g_event_tail = NULL;
 static pthread_mutex_t g_event_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_event_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_handlers_done = PTHREAD_COND_INITIALIZER;
+static int g_handler_count;
 
 static void push_event(const message_t* msg, const char* from_id) {
     msg_event_t* e = (msg_event_t*)malloc(sizeof(msg_event_t));
+    if (!e) return;
     memcpy(&e->msg, msg, sizeof(message_t));
     strncpy(e->from_id, from_id, UUID_STR_LEN);
     e->from_id[UUID_STR_LEN] = '\0';
@@ -50,19 +56,11 @@ static void push_event(const message_t* msg, const char* from_id) {
         g_event_head = e;
     }
     g_event_tail = e;
-    pthread_cond_signal(&g_event_cond);
     pthread_mutex_unlock(&g_event_lock);
 }
 
 static msg_event_t* pop_event(void) {
     pthread_mutex_lock(&g_event_lock);
-    if (!g_event_head) {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        ts.tv_sec += 0;
-        ts.tv_nsec += 100000000;
-        pthread_cond_timedwait(&g_event_cond, &g_event_lock, &ts);
-    }
     msg_event_t* e = g_event_head;
     if (e) {
         g_event_head = e->next;
@@ -80,7 +78,7 @@ static void* connector_thread(void* arg);
 
 static void handle_signal(int sig) {
     (void)sig;
-    g_running = false;
+    g_interrupted = 1;
 }
 
 static bool is_valid_username(const char* name) {
@@ -156,26 +154,25 @@ static int app_init(void) {
 }
 
 static void app_cleanup(void) {
-    g_running = false;
-    discovery_cleanup();
+    if (!g_wipe_requested) {
+        storage_save_rooms();
+        storage_save_trusted_keys();
+        storage_save_config(g_node_id, g_username);
+        storage_save_peers();
+    }
     tui_cleanup(&g_tui);
     if (g_listen_sock != INVALID_NET_SOCKET) {
         net_close(g_listen_sock);
         g_listen_sock = INVALID_NET_SOCKET;
     }
-    peer_disconnect_all();
     peer_cleanup();
-    storage_save_rooms();
-    storage_save_trusted_keys();
     room_cleanup();
     net_cleanup();
-    storage_save_config(g_node_id, g_username);
-    storage_save_peers();
     crypto_cleanup();
 }
 
 static char* build_user_list(void) {
-    static char buf[4096];
+    static char buf[(MAX_PEERS + 1) * (MAX_USERNAME_LEN + 1) + 1];
     buf[0] = '\0';
     size_t pos = 0;
 
@@ -193,12 +190,12 @@ static char* build_user_list(void) {
     peer_unlock();
 
     size_t mylen = strlen(g_username);
-    if (pos + mylen + 1 <= sizeof(buf)) {
+    if (pos + mylen + 1 < sizeof(buf)) {
         memcpy(buf + pos, g_username, mylen);
         pos += mylen;
         buf[pos++] = '\0';
-        buf[pos] = '\0';
     }
+    buf[pos] = '\0';
 
     return buf;
 }
@@ -214,6 +211,24 @@ static int connected_peer_count(void) {
     }
     peer_unlock();
     return c;
+}
+
+static void init_local_message(message_t* msg, message_type_t type) {
+    memset(msg, 0, sizeof(*msg));
+    message_generate_id(msg->msg_id);
+    strncpy(msg->sender_id, g_node_id, UUID_STR_LEN);
+    pthread_mutex_lock(&g_username_lock);
+    strncpy(msg->sender_name, g_username, MAX_USERNAME_LEN);
+    pthread_mutex_unlock(&g_username_lock);
+    msg->timestamp_ms = now_ms();
+    msg->type = type;
+}
+
+static void broadcast_ping(void) {
+    message_t ping;
+    init_local_message(&ping, MSG_PING);
+    message_cache_add(ping.msg_id);
+    message_flood(&ping, NULL);
 }
 
 static void send_message(const char* text, message_type_t type, const char* target, const char* room) {
@@ -249,10 +264,12 @@ static void send_message(const char* text, message_type_t type, const char* targ
         unsigned char room_key[ROOM_KEY_LEN];
         if (room_get_key(msg.room, room_key) == 0) {
             if (crypto_encrypt_room_msg(text, strlen(text), room_key,
-                                         msg.payload, sizeof(msg.payload),
-                                         msg.nonce, sizeof(msg.nonce)) == 0) {
-                msg.type = ROOM_ENC;
+                                        msg.payload, sizeof(msg.payload),
+                                        msg.nonce, sizeof(msg.nonce)) != 0) {
+                tui_add_message(&g_tui, NULL, "Could not encrypt the room message");
+                return;
             }
+            msg.type = ROOM_ENC;
         }
     }
 
@@ -325,8 +342,8 @@ static void process_message(const message_t* msg, const char* from_id) {
             unsigned char room_key[ROOM_KEY_LEN];
             if (strcmp(msg->target_id, g_node_id) == 0 &&
                 crypto_unseal_room_key(msg->encrypted_key, room_key) == 0) {
-                room_set_key(msg->room, room_key);
-                room_create(msg->room);
+                if (room_create(msg->room) != 0 || room_set_key(msg->room, room_key) != 0)
+                    break;
                 char display[128];
                 snprintf(display, sizeof(display),
                          "*** Received key for encrypted room '%s'", msg->room);
@@ -394,37 +411,21 @@ static void process_message(const message_t* msg, const char* from_id) {
             message_flood(msg, from_id);
             break;
         }
-        case MSG_PING: {
-            message_t pong;
-            memset(&pong, 0, sizeof(pong));
-            message_generate_id(pong.msg_id);
-            strncpy(pong.sender_id, g_node_id, UUID_STR_LEN);
-            strncpy(pong.sender_name, g_username, MAX_USERNAME_LEN);
-            pong.timestamp_ms = now_ms();
-            pong.type = MSG_PONG;
-            message_cache_add(pong.msg_id);
-
-            char serialized[MAX_PACKET_SIZE];
-            int slen = message_serialize(&pong, serialized, sizeof(serialized));
-            if (slen > 0 && from_id) {
-                net_socket_t target_sock = INVALID_NET_SOCKET;
-                peer_lock();
-                peer_t* p = peer_find(from_id);
-                if (p && p->connected) target_sock = p->sock;
-                peer_unlock();
-                if (target_sock != INVALID_NET_SOCKET) {
-                    uint32_t nlen = htonl((uint32_t)slen + 4);
-                    net_send_all(target_sock, (const char*)&nlen, 4);
-                    net_send_all(target_sock, serialized, (size_t)slen);
-                }
+        case MSG_PING:
+        case MSG_PONG: {
+            if (strcmp(from_id, msg->sender_id) == 0 && is_valid_username(msg->sender_name))
+                peer_set_username(from_id, msg->sender_name);
+            if (msg->type == MSG_PING) {
+                message_t pong;
+                init_local_message(&pong, MSG_PONG);
+                message_send_to_peer(from_id, &pong);
             }
             break;
         }
-        case MSG_PONG: {
-            peer_lock();
-            peer_t* p = peer_find(msg->sender_id);
-            if (p) p->last_seen_ms = now_ms();
-            peer_unlock();
+        case MSG_PRESENCE: {
+            if (is_valid_username(msg->sender_name))
+                peer_set_username(msg->sender_id, msg->sender_name);
+            message_flood(msg, from_id);
             break;
         }
         case MSG_INFO: {
@@ -471,6 +472,7 @@ static void process_command(const char* cmd) {
         tui_add_message(&g_tui, NULL, "  /e2ee_invite <user> <room> - Invite to encrypted room");
         tui_add_message(&g_tui, NULL, "  /trust <user>    - Trust a peer's public key");
         tui_add_message(&g_tui, NULL, "  /key             - Show your public key");
+        tui_add_message(&g_tui, NULL, "  /wipe            - Wipe all data and reset to defaults");
     } else if (strcmp(buf, "join") == 0) {
         if (arg && *arg) {
             room_join(arg);
@@ -566,8 +568,15 @@ static void process_command(const char* cmd) {
         tui_add_message(&g_tui, NULL, buf2);
     } else if (strcmp(buf, "nick") == 0) {
         if (arg && is_valid_username(arg)) {
+            pthread_mutex_lock(&g_username_lock);
             strncpy(g_username, arg, MAX_USERNAME_LEN);
+            pthread_mutex_unlock(&g_username_lock);
+            discovery_set_username(g_username);
             storage_save_config(g_node_id, g_username);
+            message_t presence;
+            init_local_message(&presence, MSG_PRESENCE);
+            message_cache_add(presence.msg_id);
+            message_flood(&presence, NULL);
             tui_add_message(&g_tui, NULL, "Username changed");
             char status[128];
             snprintf(status, sizeof(status), "Username: %s | %d peers",
@@ -595,15 +604,7 @@ static void process_command(const char* cmd) {
     } else if (strcmp(buf, "quit") == 0 || strcmp(buf, "exit") == 0) {
         g_running = false;
     } else if (strcmp(buf, "ping") == 0) {
-        message_t msg;
-        memset(&msg, 0, sizeof(msg));
-        message_generate_id(msg.msg_id);
-        strncpy(msg.sender_id, g_node_id, UUID_STR_LEN);
-        strncpy(msg.sender_name, g_username, MAX_USERNAME_LEN);
-        msg.timestamp_ms = now_ms();
-        msg.type = MSG_PING;
-        message_cache_add(msg.msg_id);
-        message_flood(&msg, NULL);
+        broadcast_ping();
         tui_add_message(&g_tui, NULL, "Ping sent");
     } else if (strcmp(buf, "e2ee_create") == 0) {
         if (arg && *arg) {
@@ -714,9 +715,72 @@ static void process_command(const char* cmd) {
         } else {
             tui_add_message(&g_tui, NULL, "No identity loaded");
         }
+    } else if (strcmp(buf, "wipe") == 0) {
+        g_wipe_requested = true;
+        g_running = false;
     } else {
         tui_add_message(&g_tui, NULL, "Unknown command. Type /help");
     }
+}
+
+static int send_identity(net_socket_t sock) {
+    message_t ident;
+    init_local_message(&ident, MSG_INFO);
+    strcpy(ident.msg_id, "IDENT");
+    if (g_identity.loaded)
+        strncpy(ident.public_key, g_identity.public_key_b64, BASE64_PK_LEN - 1);
+    return message_send(sock, &ident);
+}
+
+static bool receive_identity(net_socket_t sock, message_t* ident) {
+    return message_receive(sock, ident, 5000) == MESSAGE_RECEIVED &&
+           ident->type == MSG_INFO && strcmp(ident->msg_id, "IDENT") == 0 &&
+           uuid_validate(ident->sender_id) && strcmp(ident->sender_id, g_node_id) != 0 &&
+           is_valid_username(ident->sender_name);
+}
+
+static void push_connection_notice(const char* username, const char* action) {
+    message_t notice;
+    init_local_message(&notice, MSG_INFO);
+    snprintf(notice.payload, sizeof(notice.payload), "*** %s %s", username, action);
+    push_event(&notice, "");
+}
+
+static void close_peer_socket(net_socket_t sock) {
+    char username[MAX_USERNAME_LEN + 1] = {0};
+    peer_lock();
+    peer_t* p = peer_find_by_sock(sock);
+    if (p) {
+        memcpy(username, p->username, sizeof(username));
+        p->connected = false;
+        p->sock = INVALID_NET_SOCKET;
+        p->public_key[0] = '\0';
+    }
+    peer_unlock();
+    net_close(sock);
+
+    if (g_running && username[0]) push_connection_notice(username, "disconnected");
+}
+
+static void start_peer_handler(const message_t* ident, net_socket_t sock, bool outgoing) {
+    /* In a simultaneous connection, keep the socket initiated by the lower ID. */
+    bool preferred = outgoing == (strcmp(g_node_id, ident->sender_id) < 0);
+    if (!g_running || peer_add_connection(ident, sock, outgoing, preferred) != 0) {
+        net_close(sock);
+        return;
+    }
+
+    pthread_t handler;
+    pthread_mutex_lock(&g_event_lock);
+    int result = pthread_create(&handler, NULL, peer_handler_thread, (void*)(uintptr_t)sock);
+    if (result == 0) g_handler_count++;
+    pthread_mutex_unlock(&g_event_lock);
+    if (result != 0) {
+        close_peer_socket(sock);
+        return;
+    }
+    pthread_detach(handler);
+    push_connection_notice(ident->sender_name, "connected");
 }
 
 static void* listener_thread(void* arg) {
@@ -724,121 +788,42 @@ static void* listener_thread(void* arg) {
     while (g_running) {
         net_conn_t conn;
         if (net_tcp_accept(g_listen_sock, &conn, 500) != 0) continue;
-        if (!g_running) { net_close(conn.sock); break; }
-
-        char ident[512];
-        uint32_t len;
-        if (net_recv_all(conn.sock, &len, 4, 5000) != 4) {
-            net_close(conn.sock); continue;
+        message_t ident;
+        if (!g_running || !receive_identity(conn.sock, &ident) ||
+            send_identity(conn.sock) != 0) {
+            net_close(conn.sock);
+            continue;
         }
-        len = ntohl(len);
-        if (len > sizeof(ident)) { net_close(conn.sock); continue; }
-        if (net_recv_all(conn.sock, ident, len, 5000) != (int)len) {
-            net_close(conn.sock); continue;
-        }
-        ident[len] = '\0';
-
-        message_t ident_msg;
-        if (message_deserialize(ident, len, &ident_msg) != 0 ||
-            strcmp(ident_msg.msg_id, "IDENT") != 0) {
-            net_close(conn.sock); continue;
-        }
-
-        if (ident_msg.public_key[0]) {
-            peer_set_public_key(ident_msg.sender_id, ident_msg.public_key);
-        }
-
-        bool already_connected = false;
-        peer_lock();
-        peer_t* existing = peer_find(ident_msg.sender_id);
-        if (existing && existing->connected) already_connected = true;
-        peer_unlock();
-
-        if (already_connected) { net_close(conn.sock); continue; }
-
-        message_t our_ident;
-        memset(&our_ident, 0, sizeof(our_ident));
-        strncpy(our_ident.msg_id, "IDENT", sizeof(our_ident.msg_id));
-        strncpy(our_ident.sender_id, g_node_id, UUID_STR_LEN);
-        strncpy(our_ident.sender_name, g_username, MAX_USERNAME_LEN);
-        our_ident.type = MSG_INFO;
-        if (g_identity.loaded) {
-            strncpy(our_ident.public_key, g_identity.public_key_b64,
-                    BASE64_PK_LEN - 1);
-        }
-
-        char buf[MAX_PACKET_SIZE];
-        int slen = message_serialize(&our_ident, buf, sizeof(buf));
-        if (slen > 0) {
-            uint32_t nlen = htonl((uint32_t)slen + 4);
-            net_send_all(conn.sock, (const char*)&nlen, 4);
-            net_send_all(conn.sock, buf, (size_t)slen);
-        }
-
-        peer_add_connection(ident_msg.sender_id, ident_msg.sender_name, conn.sock, false);
-
-        pthread_t handler_thread;
-        pthread_create(&handler_thread, NULL, peer_handler_thread,
-                       (void*)(intptr_t)conn.sock);
-        pthread_detach(handler_thread);
-
-        char status[128];
-        snprintf(status, sizeof(status), "Connected: %s", ident_msg.sender_name);
-        tui_set_status(&g_tui, status);
+        start_peer_handler(&ident, conn.sock, false);
     }
     return NULL;
 }
 
 static void* peer_handler_thread(void* arg) {
-    net_socket_t sock = (net_socket_t)(intptr_t)arg;
-    char buf[MAX_PACKET_SIZE];
-
+    net_socket_t sock = (net_socket_t)(uintptr_t)arg;
     while (g_running) {
-        bool still_connected = false;
+        message_t msg;
+        message_receive_result_t result = message_receive(sock, &msg, 1000);
+        if (result == MESSAGE_RECEIVE_IDLE || result == MESSAGE_RECEIVE_INVALID) continue;
+        if (result == MESSAGE_RECEIVE_ERROR) break;
+
+        char from_id[UUID_STR_LEN + 1] = {0};
         peer_lock();
         peer_t* p = peer_find_by_sock(sock);
-        if (p && p->connected) still_connected = true;
-        peer_unlock();
-        if (!still_connected) break;
-
-        uint32_t len;
-        int n = net_recv_all(sock, &len, 4, 5000);
-        if (n != 4) break;
-
-        len = ntohl(len);
-        if (len == 0 || len > MAX_PACKET_SIZE) break;
-
-        n = net_recv_all(sock, buf, len, 5000);
-        if (n != (int)len) break;
-
-        buf[len] = '\0';
-
-        message_t msg;
-        if (message_deserialize(buf, len, &msg) != 0) continue;
-
-        if (strcmp(msg.msg_id, "IDENT") == 0) continue;
-
-        push_event(&msg, msg.sender_id);
-    }
-
-    peer_lock();
-    peer_t* peer = peer_find_by_sock(sock);
-    if (peer) {
-        char msg[128];
-        snprintf(msg, sizeof(msg), "*** %s disconnected", peer->username);
-        tui_add_message(&g_tui, NULL, msg);
-        peer->connected = false;
-        if (peer->sock != INVALID_NET_SOCKET) {
-            net_close(peer->sock);
-            peer->sock = INVALID_NET_SOCKET;
+        if (p && p->connected) {
+            p->last_seen_ms = now_ms();
+            memcpy(from_id, p->node_id, sizeof(from_id));
         }
-    } else if (sock != INVALID_NET_SOCKET) {
         peer_unlock();
-        net_close(sock);
-        return NULL;
-    }
-    peer_unlock();
 
+        if (!from_id[0]) break;
+        if (strcmp(msg.msg_id, "IDENT") != 0) push_event(&msg, from_id);
+    }
+
+    close_peer_socket(sock);
+    pthread_mutex_lock(&g_event_lock);
+    if (--g_handler_count == 0) pthread_cond_signal(&g_handlers_done);
+    pthread_mutex_unlock(&g_event_lock);
     return NULL;
 }
 
@@ -855,112 +840,64 @@ static void* connector_thread(void* arg) {
         int ntargets = 0;
 
         peer_lock();
-        for (int i = 0; ; i++) {
+        uint64_t now = now_ms();
+        for (int i = 0; ntargets < MAX_PEERS; i++) {
             peer_t* p = peer_get(i);
             if (!p) break;
-            if (p->connected) continue;
-            if (now_ms() - p->last_seen_ms < RECONNECT_INTERVAL_MS) continue;
-            if (ntargets < MAX_PEERS) {
-                memcpy(targets[ntargets].node_id, p->node_id, UUID_STR_LEN + 1);
-                strncpy(targets[ntargets].addr, p->addr, INET6_ADDRSTRLEN - 1);
-                targets[ntargets].port = p->port;
-                ntargets++;
-            }
+            if (p->connected || !p->addr[0] || p->port == 0 ||
+                strcmp(p->node_id, g_node_id) == 0) continue;
+            if (p->last_connect_attempt_ms && now >= p->last_connect_attempt_ms &&
+                now - p->last_connect_attempt_ms < RECONNECT_INTERVAL_MS) continue;
+
+            reconnect_target_t* target = &targets[ntargets++];
+            memcpy(target->node_id, p->node_id, sizeof(target->node_id));
+            memcpy(target->addr, p->addr, sizeof(target->addr));
+            target->port = p->port;
+            p->last_connect_attempt_ms = now;
         }
         peer_unlock();
 
         for (int i = 0; i < ntargets && g_running; i++) {
-            net_socket_t sock = peer_connect_to(targets[i].addr, targets[i].port);
-            if (sock < 0) continue;
+            const reconnect_target_t* target = &targets[i];
+            if (peer_is_connected(target->node_id)) continue;
+            net_socket_t sock = peer_connect_to(target->addr, target->port);
+            if (sock == INVALID_NET_SOCKET) continue;
 
-            int flag = 1;
-            setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char*)&flag, sizeof(flag));
-
-            message_t ident_msg;
-            memset(&ident_msg, 0, sizeof(ident_msg));
-            strncpy(ident_msg.msg_id, "IDENT", sizeof(ident_msg.msg_id));
-            strncpy(ident_msg.sender_id, g_node_id, UUID_STR_LEN);
-            strncpy(ident_msg.sender_name, g_username, MAX_USERNAME_LEN);
-            ident_msg.type = MSG_INFO;
-            if (g_identity.loaded) {
-                strncpy(ident_msg.public_key, g_identity.public_key_b64,
-                        BASE64_PK_LEN - 1);
-            }
-
-            char buf[MAX_PACKET_SIZE];
-            int slen = message_serialize(&ident_msg, buf, sizeof(buf));
-            if (slen > 0) {
-                uint32_t nlen = htonl((uint32_t)slen + 4);
-                net_send_all(sock, (const char*)&nlen, 4);
-                net_send_all(sock, buf, (size_t)slen);
-            }
-
-            uint32_t rlen;
-            if (net_recv_all(sock, &rlen, 4, 5000) != 4) { net_close(sock); continue; }
-            rlen = ntohl(rlen);
-            if (rlen > sizeof(buf)) { net_close(sock); continue; }
-            if (net_recv_all(sock, buf, rlen, 5000) != (int)rlen) { net_close(sock); continue; }
-            buf[rlen] = '\0';
-
-            message_t peer_ident;
-            if (message_deserialize(buf, rlen, &peer_ident) != 0) { net_close(sock); continue; }
-
-            if (peer_ident.public_key[0]) {
-                peer_set_public_key(targets[i].node_id, peer_ident.public_key);
-            }
-
-            peer_lock();
-            peer_t* p = peer_find(targets[i].node_id);
-            if (p && !p->connected) {
-                p->connected = true;
-                p->sock = sock;
-                p->last_seen_ms = now_ms();
-
-                pthread_t handler_thread;
-                pthread_create(&handler_thread, NULL, peer_handler_thread,
-                               (void*)(intptr_t)sock);
-                pthread_detach(handler_thread);
-
-                char status[128];
-                snprintf(status, sizeof(status), "Connected to: %s", p->username);
-                tui_set_status(&g_tui, status);
-            } else {
+            message_t ident;
+            if (!g_running || send_identity(sock) != 0 || !receive_identity(sock, &ident) ||
+                strcmp(ident.sender_id, target->node_id) != 0) {
                 net_close(sock);
+                continue;
             }
-            peer_unlock();
+            start_peer_handler(&ident, sock, true);
         }
 
-        for (int i = 0; i < 50 && g_running; i++) msleep(100);
+        for (int i = 0; i < 5 && g_running; i++) msleep(100);
     }
     return NULL;
 }
 
-int main(int argc, char* argv[]) {
-    (void)argc;
-    (void)argv;
-
-    signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
-
-    if (app_init() != 0) {
-        fprintf(stderr, "Failed to initialize application\n");
-        return 1;
-    }
-
+static int run_app(bool wiped) {
     g_running = true;
-
-    discovery_start();
-    pthread_create(&g_listener_thread, NULL, listener_thread, NULL);
-    pthread_create(&g_connector_thread, NULL, connector_thread, NULL);
+    bool listener_started = pthread_create(&g_listener_thread, NULL, listener_thread, NULL) == 0;
+    bool connector_started = listener_started &&
+                             pthread_create(&g_connector_thread, NULL, connector_thread, NULL) == 0;
+    bool started = connector_started && discovery_start() == 0;
+    if (!started) g_running = false;
 
     tui_set_status(&g_tui, "Meshtalk started");
+    if (wiped) tui_add_message(&g_tui, NULL, "All data wiped. Restarted fresh.");
+    tui_add_message(&g_tui, NULL, "--- Meshtalk v1.0 ---");
+    tui_add_message(&g_tui, NULL, "Type /help for commands");
+    tui_add_message(&g_tui, NULL, "  /nick <name>  /join <room>  /msg <user> <text>");
+    tui_add_message(&g_tui, NULL, "  /create, /leave, /users, /history, /ping, /quit");
 
-    while (g_running) {
+    uint64_t last_ping = now_ms();
+    while (g_running && !g_interrupted) {
         char input[MAX_LINE_LEN];
         int n = tui_get_input(&g_tui, input, sizeof(input));
-        if (n > 0) {
-            process_command(input);
-        }
+        if (n > 0) process_command(input);
+        if (!g_running) break;
 
         msg_event_t* e;
         while ((e = pop_event()) != NULL) {
@@ -970,19 +907,52 @@ int main(int argc, char* argv[]) {
 
         char* users = build_user_list();
         tui_update_users(&g_tui, users, connected_peer_count() + 1);
+        tui_draw(&g_tui);
 
+        uint64_t now = now_ms();
+        if (now < last_ping || now - last_ping >= PING_INTERVAL_MS) {
+            broadcast_ping();
+            last_ping = now;
+        }
         peer_check_timeouts();
-
-        msleep(50);
+        msleep(20);
     }
 
-    tui_set_status(&g_tui, "Shutting down...");
-    discovery_stop();
     g_running = false;
+    tui_set_status(&g_tui, "Shutting down...");
+    discovery_cleanup();
+    if (listener_started) pthread_join(g_listener_thread, NULL);
+    if (connector_started) pthread_join(g_connector_thread, NULL);
+    peer_disconnect_all();
+    pthread_mutex_lock(&g_event_lock);
+    while (g_handler_count > 0) pthread_cond_wait(&g_handlers_done, &g_event_lock);
+    pthread_mutex_unlock(&g_event_lock);
 
-    pthread_join(g_listener_thread, NULL);
-    pthread_join(g_connector_thread, NULL);
-
+    msg_event_t* e;
+    while ((e = pop_event()) != NULL) free(e);
     app_cleanup();
+
+    if (!started) fprintf(stderr, "Failed to start Meshtalk network workers\n");
+    return started ? 0 : 1;
+}
+
+int main(void) {
+    signal(SIGINT, handle_signal);
+    signal(SIGTERM, handle_signal);
+
+    bool wiped = false;
+    do {
+        g_wipe_requested = false;
+        if (app_init() != 0) {
+            fprintf(stderr, "Failed to initialize application\n");
+            return 1;
+        }
+        if (run_app(wiped) != 0) return 1;
+        wiped = g_wipe_requested;
+        if (wiped && storage_wipe_all() != 0) {
+            fprintf(stderr, "Could not wipe all Meshtalk data\n");
+            return 1;
+        }
+    } while (wiped && !g_interrupted);
     return 0;
 }

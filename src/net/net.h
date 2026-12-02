@@ -28,6 +28,8 @@
     #define NET_EINTR EINTR
 #endif
 
+#define NET_RECV_TIMEOUT (-2)
+
 typedef struct {
     net_socket_t sock;
     struct sockaddr_storage addr;
@@ -36,6 +38,7 @@ typedef struct {
 
 int  net_init(void);
 void net_cleanup(void);
+int  net_shutdown(net_socket_t sock);
 int  net_close(net_socket_t sock);
 
 int  net_tcp_listen(uint16_t port, net_socket_t* out_sock);
@@ -43,6 +46,7 @@ int  net_tcp_accept(net_socket_t listen_sock, net_conn_t* out_conn, int timeout_
 int  net_tcp_connect(const char* host, uint16_t port, net_conn_t* out_conn, int timeout_ms);
 
 int  net_send(net_socket_t sock, const void* data, size_t len);
+/* Returns NET_RECV_TIMEOUT if no bytes arrive within timeout_ms. */
 int  net_recv(net_socket_t sock, void* buf, size_t len, int timeout_ms);
 int  net_send_all(net_socket_t sock, const void* data, size_t len);
 int  net_recv_all(net_socket_t sock, void* buf, size_t len, int timeout_ms);

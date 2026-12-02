@@ -36,6 +36,7 @@ int room_create(const char* name) {
     if (room_find(name)) return 0;
 
     room_t* r = (room_t*)calloc(1, sizeof(room_t));
+    if (!r) return -1;
     strncpy(r->name, name, MAX_ROOM_LEN);
     r->name[MAX_ROOM_LEN] = '\0';
     r->is_joined = false;
@@ -59,11 +60,15 @@ int room_create_encrypted(const char* name) {
     if (r) return r->is_encrypted ? 0 : -1;
 
     r = (room_t*)calloc(1, sizeof(room_t));
+    if (!r) return -1;
+    if (crypto_generate_room_key(r->room_key) != 0) {
+        free(r);
+        return -1;
+    }
     strncpy(r->name, name, MAX_ROOM_LEN);
     r->name[MAX_ROOM_LEN] = '\0';
     r->is_joined = false;
     r->is_encrypted = true;
-    crypto_generate_room_key(r->room_key);
     r->created_ms = now_ms();
     r->history.head = r->history.tail = NULL;
     r->history.count = 0;

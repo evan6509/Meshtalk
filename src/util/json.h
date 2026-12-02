@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -19,6 +20,7 @@ const char* json_build(json_builder_t* jb);
 int json_parse_string(const char* json, const char* key, char* out, size_t out_size);
 int json_parse_int(const char* json, const char* key, int64_t* out);
 int json_parse_uint64(const char* json, const char* key, uint64_t* out);
+int json_parse_bool(const char* json, const char* key, bool* out);
 
 char* json_escape(const char* str);
 void json_unescape(char* str);

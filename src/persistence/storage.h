@@ -25,3 +25,5 @@ int  storage_load_trusted_keys(void);
 
 int  storage_save_rooms(void);
 int  storage_load_rooms(void);
+
+int  storage_wipe_all(void);

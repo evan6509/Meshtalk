@@ -1,18 +1,14 @@
 #include "message.h"
 #include "../util/uuid.h"
 #include "../peer/peer.h"
-#include "../net/net.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-#ifdef _WIN32
-#include <winsock2.h>
-#else
-#include <arpa/inet.h>
-#endif
-
 #define CACHE_BUCKETS 256
+#define FRAME_HEADER_SIZE (sizeof(uint32_t))
+#define FRAME_BUFFER_SIZE (FRAME_HEADER_SIZE + MAX_PACKET_SIZE + 1)
+#define FRAME_READ_TIMEOUT_MS 5000
 
 typedef struct cache_entry_s {
     char msg_id[UUID_STR_LEN + 1];
@@ -85,6 +81,48 @@ int message_deserialize(const char* json, size_t len, message_t* msg) {
     json_parse_string(json, "nonce", msg->nonce, sizeof(msg->nonce));
 
     return 0;
+}
+
+static int message_build_frame(const message_t* msg, char* frame) {
+    int payload_len = message_serialize(msg, frame + FRAME_HEADER_SIZE, MAX_PACKET_SIZE + 1);
+    if (payload_len <= 0) return -1;
+
+    uint32_t header = htonl((uint32_t)payload_len);
+    memcpy(frame, &header, FRAME_HEADER_SIZE);
+    return (int)FRAME_HEADER_SIZE + payload_len;
+}
+
+int message_send(net_socket_t sock, const message_t* msg) {
+    char frame[FRAME_BUFFER_SIZE];
+    int len = message_build_frame(msg, frame);
+    if (len < 0) return -1;
+
+    return net_send_all(sock, frame, (size_t)len) == len ? 0 : -1;
+}
+
+message_receive_result_t message_receive(net_socket_t sock, message_t* msg,
+                                         int idle_timeout_ms) {
+    uint32_t header;
+    char* header_bytes = (char*)&header;
+    int received = net_recv(sock, header_bytes, FRAME_HEADER_SIZE, idle_timeout_ms);
+    if (received == NET_RECV_TIMEOUT) return MESSAGE_RECEIVE_IDLE;
+    if (received <= 0) return MESSAGE_RECEIVE_ERROR;
+
+    size_t remaining = FRAME_HEADER_SIZE - (size_t)received;
+    if (remaining > 0 &&
+        net_recv_all(sock, header_bytes + received, remaining, FRAME_READ_TIMEOUT_MS) != (int)remaining)
+        return MESSAGE_RECEIVE_ERROR;
+
+    uint32_t len = ntohl(header);
+    if (len == 0 || len > MAX_PACKET_SIZE) return MESSAGE_RECEIVE_ERROR;
+
+    char payload[MAX_PACKET_SIZE + 1];
+    if (net_recv_all(sock, payload, len, FRAME_READ_TIMEOUT_MS) != (int)len)
+        return MESSAGE_RECEIVE_ERROR;
+    payload[len] = '\0';
+
+    if (message_deserialize(payload, len, msg) != 0) return MESSAGE_RECEIVE_INVALID;
+    return MESSAGE_RECEIVED;
 }
 
 bool message_is_duplicate(const char* msg_id) {
@@ -180,29 +218,47 @@ void message_list_free(message_list_t* list) {
     list->count = 0;
 }
 
-void message_flood(const message_t* msg, const char* exclude_id) {
-    char serialized[MAX_PACKET_SIZE];
-    int slen = message_serialize(msg, serialized, sizeof(serialized));
-    if (slen <= 0) return;
+static int message_send_peer_frame(const char* node_id, const char* frame, size_t len) {
+    int result = -1;
+    peer_lock();
+    peer_t* peer = peer_find(node_id);
+    if (peer && peer->connected && net_is_valid_socket(peer->sock)) {
+        if (net_send_all(peer->sock, frame, len) == (int)len) {
+            result = 0;
+        } else {
+            net_shutdown(peer->sock);
+        }
+    }
+    peer_unlock();
+    return result;
+}
 
-    /* Collect sockets under lock, send outside lock */
-    net_socket_t socks[MAX_PEERS];
-    int nsocks = 0;
+int message_send_to_peer(const char* node_id, const message_t* msg) {
+    char frame[FRAME_BUFFER_SIZE];
+    int len = message_build_frame(msg, frame);
+    if (len < 0) return -1;
+    return message_send_peer_frame(node_id, frame, (size_t)len);
+}
+
+void message_flood(const message_t* msg, const char* exclude_id) {
+    char frame[FRAME_BUFFER_SIZE];
+    int len = message_build_frame(msg, frame);
+    if (len < 0) return;
+
+    char peer_ids[MAX_PEERS][UUID_STR_LEN + 1];
+    int count = 0;
 
     peer_lock();
-    for (int i = 0; i < peer_count(); i++) {
+    for (int i = 0; count < MAX_PEERS; i++) {
         peer_t* p = peer_get(i);
-        if (!p || !p->connected) continue;
+        if (!p) break;
+        if (!p->connected) continue;
         if (exclude_id && strcmp(p->node_id, exclude_id) == 0) continue;
-        if (nsocks < MAX_PEERS) socks[nsocks++] = p->sock;
+        memcpy(peer_ids[count++], p->node_id, sizeof(p->node_id));
     }
     peer_unlock();
 
-    if (nsocks == 0) return;
-
-    uint32_t nlen = htonl((uint32_t)slen + 4);
-    for (int i = 0; i < nsocks; i++) {
-        net_send_all(socks[i], (const char*)&nlen, 4);
-        net_send_all(socks[i], serialized, (size_t)slen);
+    for (int i = 0; i < count; i++) {
+        message_send_peer_frame(peer_ids[i], frame, (size_t)len);
     }
 }

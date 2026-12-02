@@ -13,10 +13,21 @@ void net_cleanup(void) {
     WSACleanup();
 }
 
+int net_shutdown(net_socket_t sock) {
+    return shutdown(sock, SD_BOTH);
+}
+
 int net_close(net_socket_t sock) {
     if (sock == INVALID_SOCKET) return -1;
-    shutdown(sock, SD_BOTH);
+    net_shutdown(sock);
     return closesocket(sock);
+}
+
+static int configure_tcp_socket(net_socket_t sock) {
+    DWORD timeout = 1000;
+    int flag = 1;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char*)&flag, sizeof(flag));
+    return setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
 }
 
 int net_tcp_listen(uint16_t port, net_socket_t* out_sock) {
@@ -60,6 +71,10 @@ int net_tcp_accept(net_socket_t listen_sock, net_conn_t* out_conn, int timeout_m
 
     SOCKET client = accept(listen_sock, (struct sockaddr*)&out_conn->addr, &addr_len);
     if (client == INVALID_SOCKET) return -1;
+    if (configure_tcp_socket(client) != 0) {
+        closesocket(client);
+        return -1;
+    }
 
     out_conn->sock = client;
     out_conn->addr_len = addr_len;
@@ -114,8 +129,10 @@ int net_tcp_connect(const char* host, uint16_t port, net_conn_t* out_conn, int t
     }
 
     net_set_nonblocking(sock, false);
-    int flag = 1;
-    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char*)&flag, sizeof(flag));
+    if (configure_tcp_socket(sock) != 0) {
+        closesocket(sock);
+        return -1;
+    }
 
     out_conn->sock = sock;
     out_conn->addr_len = sizeof(addr);
@@ -134,7 +151,8 @@ int net_recv(net_socket_t sock, void* buf, size_t len, int timeout_ms) {
         FD_ZERO(&fds);
         FD_SET(sock, &fds);
         int ret = select(0, &fds, NULL, NULL, &tv);
-        if (ret <= 0) return -1;
+        if (ret == 0) return NET_RECV_TIMEOUT;
+        if (ret < 0) return -1;
     }
     return recv(sock, (char*)buf, (int)len, 0);
 }
@@ -155,15 +173,7 @@ int net_recv_all(net_socket_t sock, void* buf, size_t len, int timeout_ms) {
     char* ptr = (char*)buf;
     size_t remaining = len;
     while (remaining > 0) {
-        if (timeout_ms > 0) {
-            struct timeval tv = { timeout_ms / 1000, (timeout_ms % 1000) * 1000 };
-            fd_set fds;
-            FD_ZERO(&fds);
-            FD_SET(sock, &fds);
-            int ret = select(0, &fds, NULL, NULL, &tv);
-            if (ret <= 0) return -1;
-        }
-        int n = recv(sock, ptr, (int)remaining, 0);
+        int n = net_recv(sock, ptr, remaining, timeout_ms);
         if (n <= 0) return -1;
         ptr += n;
         remaining -= n;
