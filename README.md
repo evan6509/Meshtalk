@@ -65,7 +65,7 @@ Pre-built binaries for all platforms are on the [releases page](https://github.c
 
 **First run:** A unique node ID is generated and saved to `~/.meshtalk/meshtalk.json`. Your default username is "anonymous". Change it with `/nick yourname`.
 
-Run Meshtalk in an interactive terminal. Enter sends to the room shown in the prompt. Use the arrow keys, Home, and End to edit a line, or Page Up and Page Down to scroll through activity. Widen the terminal to show the online-user sidebar.
+Run Meshtalk in an interactive terminal. Enter sends to the destination shown beside the prompt, either General or a named room. Activity labels each message with its room or `DM`. Use the arrow keys, Home, and End to edit a line, or Page Up and Page Down to scroll. Widen the terminal to show the online-user sidebar.
 
 **On a LAN:** Just launch the app on multiple machines. They will discover each other automatically within 5 seconds. No configuration needed.
 

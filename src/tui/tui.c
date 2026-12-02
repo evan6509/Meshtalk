@@ -10,7 +10,8 @@
 typedef struct {
     char* text;
     char time[6];
-    int sender_len;
+    int label_len;
+    int sender_end;
     int rows;
 } tui_message_t;
 
@@ -166,18 +167,37 @@ void tui_update_users(tui_t* tui, const char* users, int num_users) {
     p->peer_count = num_users - 1;
 }
 
-void tui_add_message(tui_t* tui, const char* sender, const char* text) {
+static void format_room(char* label, size_t size, const char* room) {
+    if (strcmp(room, "general") == 0) {
+        copy_label(label, size, "General");
+    } else if (!*room) {
+        copy_label(label, size, "Unknown room");
+    } else {
+        label[0] = '#';
+        copy_label(label + 1, size - 1, room);
+    }
+}
+
+static void add_activity(tui_t* tui, const char* label, const char* sender, const char* text) {
     tui_priv_t* p = tui->priv;
+    size_t label_len = label ? strlen(label) : 0;
+    size_t label_prefix = label_len ? label_len + 3 : 0;
     size_t name_len = sender ? strlen(sender) : 0;
-    size_t prefix = name_len ? name_len + 2 : 0;
+    size_t prefix = label_prefix + (name_len ? name_len + 2 : 0);
     size_t len = text ? strlen(text) : 0;
     char* line = malloc(prefix + len + 1);
     if (!line) return;
 
-    if (prefix) {
-        for (size_t i = 0; i < name_len; i++) line[i] = display_char(sender[i]);
-        line[name_len] = ':';
-        line[name_len + 1] = ' ';
+    if (label_prefix) {
+        line[0] = '[';
+        memcpy(line + 1, label, label_len);
+        line[label_len + 1] = ']';
+        line[label_len + 2] = ' ';
+    }
+    if (name_len) {
+        for (size_t i = 0; i < name_len; i++) line[label_prefix + i] = display_char(sender[i]);
+        line[label_prefix + name_len] = ':';
+        line[label_prefix + name_len + 1] = ' ';
     }
     for (size_t i = 0; i < len; i++) {
         char c = text[i];
@@ -193,7 +213,8 @@ void tui_add_message(tui_t* tui, const char* sender, const char* text) {
 
     tui_message_t* msg = message_at(p, p->message_count++);
     msg->text = line;
-    msg->sender_len = (int)name_len;
+    msg->label_len = label_prefix ? (int)label_prefix - 1 : 0;
+    msg->sender_end = name_len ? (int)prefix - 1 : 0;
     msg->rows = p->wrap_width ? count_rows(line, p->wrap_width) : 0;
     if (p->scroll) p->scroll += msg->rows;
     time_t now = time(NULL);
@@ -201,6 +222,19 @@ void tui_add_message(tui_t* tui, const char* sender, const char* text) {
     strcpy(msg->time, "--:--");
     if (local) strftime(msg->time, sizeof(msg->time), "%H:%M", local);
     p->redraw = true;
+}
+
+void tui_add_message(tui_t* tui, const char* sender, const char* text) {
+    add_activity(tui, NULL, sender, text);
+}
+
+void tui_add_chat(tui_t* tui, const char* room, const char* sender, const char* text) {
+    char label[MAX_ROOM_LEN + 2];
+    if (room)
+        format_room(label, sizeof(label), room);
+    else
+        copy_label(label, sizeof(label), "DM");
+    add_activity(tui, label, sender, text);
 }
 
 static void draw_users(const tui_priv_t* p, int column, int width, int bottom) {
@@ -226,6 +260,32 @@ static void draw_users(const tui_priv_t* p, int column, int width, int bottom) {
         }
         row++;
     }
+    style(p, "0");
+}
+
+static void draw_message_slice(const tui_priv_t* p, const tui_message_t* msg,
+                               const char* slice, int length) {
+    int label_left = msg->label_len - (int)(slice - msg->text);
+    if (label_left > 0) {
+        int visible = label_left < length ? label_left : length;
+        style(p, "7");
+        printf("%.*s", visible, slice);
+        slice += visible;
+        length -= visible;
+        style(p, "0");
+    }
+
+    int sender_left = msg->sender_end - (int)(slice - msg->text);
+    if (sender_left > 0) {
+        int visible = sender_left < length ? sender_left : length;
+        style(p, "1");
+        printf("%.*s", visible, slice);
+        slice += visible;
+        length -= visible;
+    }
+
+    style(p, msg->sender_end ? "0" : "2");
+    printf("%.*s", length, slice);
     style(p, "0");
 }
 
@@ -277,17 +337,7 @@ static void draw_messages(tui_priv_t* p, int stop, int bottom) {
                 print_at(row, 2, 5, msg->time);
             }
             move_to(row, text_col);
-            int sender_left = msg->sender_len ? msg->sender_len + 1 - (int)(slice - msg->text) : 0;
-            if (sender_left > 0) {
-                int prefix = sender_left < length ? sender_left : length;
-                style(p, "1");
-                printf("%.*s", prefix, slice);
-                slice += prefix;
-                length -= prefix;
-            }
-            style(p, msg->sender_len ? "0" : "2");
-            printf("%.*s", length, slice);
-            style(p, "0");
+            draw_message_slice(p, msg, slice, length);
         }
     }
 }
@@ -295,18 +345,20 @@ static void draw_messages(tui_priv_t* p, int stop, int bottom) {
 static void draw_input(tui_t* tui, tui_priv_t* p, bool compact) {
     int row = compact ? tui->height : tui->height - 1;
     int width = tui->width;
-    int room_width = width >= 24 ? width / 3 : 0;
-    if (room_width > 18) room_width = 18;
-    char prefix[40];
-    if (room_width > 0) {
-        bool clipped = strlen(p->room) > (size_t)room_width;
-        snprintf(prefix, sizeof(prefix), " #%.*s%s%s > ",
-                 clipped ? room_width - 3 : room_width, p->room,
-                 clipped ? "..." : "", p->encrypted ? (width >= 32 ? " [E2EE]" : "*") : "");
-    } else {
-        strcpy(prefix, width >= 5 ? "> " : ">");
+    char context[40] = "";
+    if (width >= 16) {
+        char label[MAX_ROOM_LEN + 2];
+        format_room(label, sizeof(label), p->room);
+        int limit = width / 3 + 2;
+        if (limit > 22) limit = 22;
+        bool clipped = strlen(label) > (size_t)limit;
+        const char* room_prefix = label[0] == '#' && width >= 32 ? "Room " : "";
+        snprintf(context, sizeof(context), " %s%.*s%s%s ", room_prefix,
+                 clipped ? limit - 3 : limit, label, clipped ? "..." : "",
+                 p->encrypted ? (width >= 40 ? " [E2EE]" : "*") : "");
     }
-    int prefix_len = (int)strlen(prefix);
+    const char* prompt = width < 5 ? ">" : context[0] ? " > " : "> ";
+    int prefix_len = (int)(strlen(context) + strlen(prompt));
     int available = width - prefix_len - 1;
     if (available < 0) available = 0;
 
@@ -318,8 +370,13 @@ static void draw_input(tui_t* tui, tui_priv_t* p, bool compact) {
 
     move_to(row, 1);
     fputs("\033[2K", stdout);
+    if (context[0]) {
+        style(p, strcmp(p->room, "general") == 0 ? "1;7" : "1;30;46");
+        fputs(context, stdout);
+        style(p, "0");
+    }
     style(p, "1");
-    fputs(prefix, stdout);
+    fputs(prompt, stdout);
     style(p, "0");
     printf("%.*s", available, p->input + p->input_offset);
     int cursor_column = prefix_len + p->cursor - p->input_offset + 1;

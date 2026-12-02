@@ -277,7 +277,7 @@ static void send_message(const char* text, message_type_t type, const char* targ
             snprintf(display, sizeof(display), "[to %s] %s", target, text);
         else
             snprintf(display, sizeof(display), "%s", text);
-        tui_add_message(&g_tui, g_username, display);
+        tui_add_chat(&g_tui, type == MSG_CHAT ? msg.room : NULL, g_username, display);
         room_add_history(hist_msg.room, &hist_msg);
     }
 }
@@ -309,7 +309,7 @@ static void process_message(const message_t* msg, const char* from_id) {
                 if (ptlen > 0) {
                     char display[512];
                     snprintf(display, sizeof(display), "[E2EE] %s", plaintext);
-                    tui_add_message(&g_tui, msg->sender_name, display);
+                    tui_add_chat(&g_tui, NULL, msg->sender_name, display);
 
                     message_t hist_msg = *msg;
                     strncpy(hist_msg.payload, plaintext, MAX_PAYLOAD_LEN - 1);
@@ -346,7 +346,7 @@ static void process_message(const message_t* msg, const char* from_id) {
                 if (ptlen > 0) {
                     char display[512];
                     snprintf(display, sizeof(display), "[E2EE] %s", plaintext);
-                    tui_add_message(&g_tui, msg->sender_name, display);
+                    tui_add_chat(&g_tui, msg->room, msg->sender_name, display);
 
                     message_t hist_msg = *msg;
                     strncpy(hist_msg.payload, plaintext, MAX_PAYLOAD_LEN - 1);
@@ -367,7 +367,7 @@ static void process_message(const message_t* msg, const char* from_id) {
         }
         case MSG_CHAT: {
             if (room_is_joined(msg->room)) {
-                tui_add_message(&g_tui, msg->sender_name, msg->payload);
+                tui_add_chat(&g_tui, msg->room, msg->sender_name, msg->payload);
                 room_add_history(msg->room, msg);
             }
             message_flood(msg, from_id);
@@ -375,23 +375,23 @@ static void process_message(const message_t* msg, const char* from_id) {
         }
         case MSG_PRIV: {
             if (strcmp(msg->target_id, g_node_id) == 0) {
-                tui_add_message(&g_tui, msg->sender_name, msg->payload);
+                tui_add_chat(&g_tui, NULL, msg->sender_name, msg->payload);
             }
             message_flood(msg, from_id);
             break;
         }
         case MSG_JOIN: {
             peer_set_username(msg->sender_id, msg->sender_name);
-            char buf[128];
-            snprintf(buf, sizeof(buf), "*** %s joined the room", msg->sender_name);
-            tui_add_message(&g_tui, NULL, buf);
+            char action[MAX_USERNAME_LEN + 16];
+            snprintf(action, sizeof(action), "%s joined", msg->sender_name);
+            tui_add_chat(&g_tui, msg->room, NULL, action);
             message_flood(msg, from_id);
             break;
         }
         case MSG_LEAVE: {
-            char buf[128];
-            snprintf(buf, sizeof(buf), "*** %s left the room", msg->sender_name);
-            tui_add_message(&g_tui, NULL, buf);
+            char action[MAX_USERNAME_LEN + 16];
+            snprintf(action, sizeof(action), "%s left", msg->sender_name);
+            tui_add_chat(&g_tui, msg->room, NULL, action);
             message_flood(msg, from_id);
             break;
         }
@@ -459,8 +459,11 @@ static void process_command(const char* cmd) {
         tui_add_message(&g_tui, NULL, "  /wipe            - Wipe all data and reset to defaults");
     } else if (strcmp(buf, "join") == 0) {
         if (arg && *arg) {
-            room_join(arg);
-            tui_add_message(&g_tui, NULL, "Joined room");
+            if (room_join(arg) != 0) {
+                tui_add_chat(&g_tui, arg, NULL, "Could not join this room");
+                return;
+            }
+            tui_add_chat(&g_tui, room_current(), NULL, "You joined");
             message_t msg;
             memset(&msg, 0, sizeof(msg));
             message_generate_id(msg.msg_id);
@@ -474,9 +477,10 @@ static void process_command(const char* cmd) {
         }
     } else if (strcmp(buf, "create") == 0) {
         if (arg && *arg) {
-            room_create(arg);
-            room_join(arg);
-            tui_add_message(&g_tui, NULL, "Room created and joined");
+            if (room_create(arg) == 0 && room_join(arg) == 0)
+                tui_add_chat(&g_tui, room_current(), NULL, "You created and joined this room");
+            else
+                tui_add_chat(&g_tui, arg, NULL, "Could not create and join this room");
         }
     } else if (strcmp(buf, "leave") == 0) {
         const char* cur = room_current();
@@ -494,7 +498,7 @@ static void process_command(const char* cmd) {
             message_cache_add(msg.msg_id);
             message_flood(&msg, NULL);
             room_leave(cur);
-            tui_add_message(&g_tui, NULL, "Left room");
+            tui_add_chat(&g_tui, msg.room, NULL, "You left");
         }
     } else if (strcmp(buf, "msg") == 0) {
         if (arg) {
@@ -574,10 +578,9 @@ static void process_command(const char* cmd) {
         message_t* hist = (message_t*)malloc(sizeof(message_t) * (size_t)limit);
         int n = room_get_history(room_current(), limit, hist);
         for (int i = 0; i < n; i++) {
-            char display[1024];
-            snprintf(display, sizeof(display), "[%s] <%s> %s",
-                     hist[i].room, hist[i].sender_name, hist[i].payload);
-            tui_add_message(&g_tui, NULL, display);
+            bool direct = hist[i].type == MSG_PRIV || hist[i].type == PRIV_ENC;
+            tui_add_chat(&g_tui, direct ? NULL : hist[i].room,
+                         hist[i].sender_name, hist[i].payload);
         }
         free(hist);
         if (n == 0) tui_add_message(&g_tui, NULL, "No history");
@@ -589,8 +592,10 @@ static void process_command(const char* cmd) {
     } else if (strcmp(buf, "e2ee_create") == 0) {
         if (arg && *arg) {
             if (room_create_encrypted(arg) == 0) {
-                room_join(arg);
-                tui_add_message(&g_tui, NULL, "Encrypted room created and joined");
+                if (room_join(arg) == 0)
+                    tui_add_chat(&g_tui, room_current(), NULL, "You created and joined this encrypted room");
+                else
+                    tui_add_chat(&g_tui, arg, NULL, "Could not join this encrypted room");
             } else {
                 tui_add_message(&g_tui, NULL, "Failed to create encrypted room");
             }
