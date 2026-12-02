@@ -1,309 +1,139 @@
-#include "tui.h"
-#include <string.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <unistd.h>
-#include <sys/select.h>
+#include "../common.h"
+#include "terminal.h"
 
-#ifdef HAVE_NCURSES
-#include <ncurses.h>
-#include <term.h>
-
-typedef struct {
-    WINDOW* msg_win;
-    WINDOW* user_win;
-    WINDOW* input_win;
-    WINDOW* status_win;
-    int msg_rows;
-    int user_rows;
-    int user_width;
-    int input_row;
-    int input_col;
-
-    /* Non-blocking input buffer */
-    char input_buf[MAX_LINE_LEN];
-    int input_len;
-} tui_priv_t;
-
-static void redraw_input(tui_priv_t* p);
-
-static void tui_resize(tui_t* tui) {
-    tui_priv_t* p = (tui_priv_t*)tui->priv;
-    int maxy, maxx;
-    getmaxyx(stdscr, maxy, maxx);
-
-    p->user_width = 20;
-    p->input_row = maxy - 1;
-    p->msg_rows = maxy - 3;
-    p->user_rows = maxy - 3;
-    p->input_col = 0;
-
-    if (p->msg_win) delwin(p->msg_win);
-    if (p->user_win) delwin(p->user_win);
-    if (p->input_win) delwin(p->input_win);
-    if (p->status_win) delwin(p->status_win);
-
-    p->msg_win = newwin(p->msg_rows, maxx - p->user_width, 0, 0);
-    p->user_win = newwin(p->user_rows, p->user_width, 0, maxx - p->user_width);
-    p->input_win = newwin(1, maxx, p->input_row, 0);
-    p->status_win = newwin(1, maxx, maxy - 2, 0);
-
-    scrollok(p->msg_win, TRUE);
-    leaveok(p->msg_win, TRUE);
-    leaveok(p->user_win, TRUE);
-    leaveok(p->status_win, TRUE);
-    keypad(p->input_win, TRUE);
-    nodelay(p->input_win, TRUE);
-    wrefresh(p->msg_win);
-    wrefresh(p->user_win);
-    wrefresh(p->input_win);
-    wrefresh(p->status_win);
-
-    tui->width = maxx;
-    tui->height = maxy;
-}
-
-int tui_init(tui_t* tui) {
-    tui_priv_t* p = (tui_priv_t*)calloc(1, sizeof(tui_priv_t));
-    tui->priv = p;
-    tui->running = true;
-    p->input_len = 0;
-    p->input_buf[0] = '\0';
-
-    initscr();
-    cbreak();
-    noecho();
-    curs_set(1);
-
-    if (has_colors()) {
-        start_color();
-        init_pair(1, COLOR_CYAN, COLOR_BLACK);
-        init_pair(2, COLOR_GREEN, COLOR_BLACK);
-        init_pair(3, COLOR_YELLOW, COLOR_BLACK);
-    }
-
-    tui_resize(tui);
-
-    wbkgd(p->status_win, A_REVERSE);
-    mvwprintw(p->user_win, 0, 1, "Online Users");
-    mvwprintw(p->status_win, 0, 0, " Meshtalk v1.0 | /help for commands ");
-    mvwprintw(p->input_win, 0, 0, "> ");
-    wrefresh(p->status_win);
-    wrefresh(p->user_win);
-    wrefresh(p->input_win);
-
-    return 0;
-}
-
-void tui_cleanup(tui_t* tui) {
-    if (!tui || !tui->priv) return;
-    tui_priv_t* p = (tui_priv_t*)tui->priv;
-    if (p->msg_win) delwin(p->msg_win);
-    if (p->user_win) delwin(p->user_win);
-    if (p->input_win) delwin(p->input_win);
-    if (p->status_win) delwin(p->status_win);
-    endwin();
-    free(p);
-    tui->priv = NULL;
-}
-
-void tui_draw(tui_t* tui) {
-    if (!tui || !tui->priv) return;
-    redraw_input((tui_priv_t*)tui->priv);
-}
-
-void tui_add_message(tui_t* tui, const char* sender, const char* text) {
-    if (!tui || !tui->priv) return;
-    tui_priv_t* p = (tui_priv_t*)tui->priv;
-    (void)p;
-    int maxx;
-    getmaxyx(stdscr, maxx, maxx);
-
-    if (sender && *sender) {
-        wattron(p->msg_win, A_BOLD | COLOR_PAIR(1));
-        wprintw(p->msg_win, "<%s> ", sender);
-        wattroff(p->msg_win, A_BOLD | COLOR_PAIR(1));
-    }
-    wprintw(p->msg_win, "%s", text ? text : "");
-    wprintw(p->msg_win, "\n");
-    wrefresh(p->msg_win);
-}
-
-void tui_set_status(tui_t* tui, const char* status) {
-    if (!tui || !tui->priv) return;
-    tui_priv_t* p = (tui_priv_t*)tui->priv;
-    int maxx;
-    getmaxyx(stdscr, maxx, maxx);
-    werase(p->status_win);
-    mvwprintw(p->status_win, 0, 0, " %s", status ? status : "");
-    wrefresh(p->status_win);
-}
-
-void tui_update_users(tui_t* tui, const char* users, int num_users) {
-    if (!tui || !tui->priv) return;
-    tui_priv_t* p = (tui_priv_t*)tui->priv;
-    werase(p->user_win);
-    box(p->user_win, 0, 0);
-    mvwprintw(p->user_win, 0, 1, "Users (%d)", num_users);
-
-    const char* cur = users;
-    int row = 1;
-    while (cur && *cur && row < p->user_rows - 1) {
-        mvwprintw(p->user_win, row, 1, "%.*s", p->user_width - 2, cur);
-        row++;
-        cur = strchr(cur, '\0');
-        if (cur) cur++;
-    }
-    wrefresh(p->user_win);
-}
-
-static void redraw_input(tui_priv_t* p) {
-    int visible = getmaxx(p->input_win) - 3;
-    if (visible < 0) visible = 0;
-    const char* text = p->input_buf;
-    if (p->input_len > visible) text += p->input_len - visible;
-    werase(p->input_win);
-    mvwprintw(p->input_win, 0, 0, "> %s", text);
-    wrefresh(p->input_win);
-}
-
-int tui_get_input(tui_t* tui, char* buf, size_t size) {
-    if (!tui || !tui->priv) return -1;
-    tui_priv_t* p = (tui_priv_t*)tui->priv;
-
-    int ch = wgetch(p->input_win);
-    if (ch == ERR) return 0;
-
-    if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
-        int len = p->input_len;
-        if (len > 0 && (size_t)len < size) {
-            memcpy(buf, p->input_buf, (size_t)len);
-            buf[len] = '\0';
-        }
-        p->input_len = 0;
-        p->input_buf[0] = '\0';
-        redraw_input(p);
-        return len > 0 && (size_t)len < size ? len : 0;
-    }
-
-    if (ch == 127 || ch == KEY_BACKSPACE || ch == '\b') {
-        if (p->input_len > 0) {
-            p->input_len--;
-            p->input_buf[p->input_len] = '\0';
-        }
-        redraw_input(p);
-        return 0;
-    }
-
-    if (ch >= 32 && ch <= 126 && p->input_len < (int)size - 2) {
-        p->input_buf[p->input_len++] = (char)ch;
-        p->input_buf[p->input_len] = '\0';
-        redraw_input(p);
-    }
-
-    return 0;
-}
-
-#else
-/* Fallback for systems without ncurses — non-blocking terminal I/O */
-
+#include <errno.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
-#include <sys/select.h>
 
-typedef struct {
-    char input_buf[MAX_LINE_LEN];
-    int input_len;
-} tui_priv_t;
+static struct termios saved_terminal;
+static bool terminal_active;
 
-static struct termios oldt;
+typedef enum {
+    INPUT_PLAIN,
+    INPUT_ESCAPE,
+    INPUT_SEQUENCE,
+} input_state_t;
 
-int tui_init(tui_t* tui) {
-    tui_priv_t* p = (tui_priv_t*)calloc(1, sizeof(tui_priv_t));
-    tui->priv = p;
-    tui->running = true;
-    p->input_len = 0;
-    p->input_buf[0] = '\0';
+#define ESCAPE_TIMEOUT_MS 100
 
-    struct termios t;
-    tcgetattr(STDIN_FILENO, &oldt);
-    t = oldt;
-    t.c_lflag &= ~(ICANON | ECHO);
-    t.c_cc[VMIN] = 0;
-    t.c_cc[VTIME] = 1;
-    tcsetattr(STDIN_FILENO, TCSANOW, &t);
+static input_state_t input_state;
+static uint64_t escape_started_ms;
+static unsigned int first_parameter;
+static bool extra_parameters;
 
-    printf("\033[2J\033[H");
-    printf("=== Meshtalk v1.0 ===\n");
-    printf("/help for commands\n\n");
-    fflush(stdout);
+int terminal_init(void) {
+    if (!isatty(STDOUT_FILENO) || tcgetattr(STDIN_FILENO, &saved_terminal) != 0)
+        return -1;
 
+    struct termios mode = saved_terminal;
+    mode.c_iflag &= ~(ICRNL | INLCR | IGNCR | ISTRIP | IXON | IXOFF);
+    mode.c_lflag &= ~(ICANON | ECHO | ECHONL | IEXTEN);
+    mode.c_cc[VMIN] = 1;
+    mode.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &mode) != 0) return -1;
+
+    input_state = INPUT_PLAIN;
+    terminal_active = true;
     return 0;
 }
 
-void tui_cleanup(tui_t* tui) {
-    tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
-    printf("\033[2J\033[H");
-    fflush(stdout);
-    free(tui->priv);
-    tui->priv = NULL;
+void terminal_cleanup(void) {
+    if (!terminal_active) return;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved_terminal);
+    terminal_active = false;
 }
 
-void tui_draw(tui_t* tui) { (void)tui; }
-
-void tui_add_message(tui_t* tui, const char* sender, const char* text) {
-    (void)tui;
-    printf("\033[2K\r");
-    if (sender && *sender) printf("<%s> ", sender);
-    printf("%s\n> %s", text ? text : "", ((tui_priv_t*)tui->priv)->input_buf);
-    fflush(stdout);
-}
-
-void tui_set_status(tui_t* tui, const char* status) {
-    (void)tui;
-    printf("\033[2K\r[%s]\n", status ? status : "");
-    fflush(stdout);
-}
-
-void tui_update_users(tui_t* tui, const char* users, int num_users) {
-    (void)tui; (void)users; (void)num_users;
-}
-
-int tui_get_input(tui_t* tui, char* buf, size_t size) {
-    if (!tui || !tui->priv) return -1;
-    tui_priv_t* p = (tui_priv_t*)tui->priv;
-
-    char c;
-    if (read(STDIN_FILENO, &c, 1) != 1) return 0;
-
-    if (c == '\n' || c == '\r') {
-        int len = p->input_len;
-        if (len > 0 && (size_t)len < size) {
-            memcpy(buf, p->input_buf, (size_t)len);
-            buf[len] = '\0';
-        }
-        p->input_len = 0;
-        p->input_buf[0] = '\0';
-        return len > 0 && (size_t)len < size ? len : 0;
+void terminal_size(int* width, int* height) {
+    struct winsize size;
+    *width = 80;
+    *height = 24;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0) {
+        if (size.ws_col > 0) *width = size.ws_col;
+        if (size.ws_row > 0) *height = size.ws_row;
     }
+}
 
-    if (c == 127 || c == '\b') {
-        if (p->input_len > 0) {
-            p->input_len--;
-            p->input_buf[p->input_len] = '\0';
-            printf("\b \b");
-            fflush(stdout);
-        }
+static int decode_sequence(unsigned char end) {
+    switch (end) {
+        case 'C': return TERMINAL_RIGHT;
+        case 'D': return TERMINAL_LEFT;
+        case 'H': return TERMINAL_HOME;
+        case 'F': return TERMINAL_END;
+        case '~':
+            switch (first_parameter) {
+                case 1:
+                case 7: return TERMINAL_HOME;
+                case 3: return TERMINAL_DELETE;
+                case 4:
+                case 8: return TERMINAL_END;
+                case 5: return TERMINAL_PAGE_UP;
+                case 6: return TERMINAL_PAGE_DOWN;
+            }
+            break;
+    }
+    return 0;
+}
+
+static int decode_key(unsigned char ch) {
+    if (ch == 27) {
+        input_state = INPUT_ESCAPE;
+        escape_started_ms = now_ms();
         return 0;
     }
 
-    if (c >= 32 && c <= 126 && p->input_len < (int)size - 2) {
-        p->input_buf[p->input_len++] = c;
-        p->input_buf[p->input_len] = '\0';
-        putchar(c);
-        fflush(stdout);
+    if (input_state == INPUT_ESCAPE) {
+        input_state = INPUT_PLAIN;
+        if (ch == '[' || ch == 'O') {
+            input_state = INPUT_SEQUENCE;
+            first_parameter = 0;
+            extra_parameters = false;
+            return 0;
+        }
     }
 
-    return 0;
+    if (input_state == INPUT_SEQUENCE) {
+        if (ch >= 0x20 && ch <= 0x3f) {
+            if (!extra_parameters && ch >= '0' && ch <= '9' && first_parameter < 100)
+                first_parameter = first_parameter * 10 + (unsigned int)(ch - '0');
+            else
+                extra_parameters = true;
+            return 0;
+        }
+
+        input_state = INPUT_PLAIN;
+        if (ch >= 0x40 && ch <= 0x7e) return decode_sequence(ch);
+    }
+
+    switch (ch) {
+        case '\n':
+        case '\r': return TERMINAL_ENTER;
+        case '\b':
+        case 127: return TERMINAL_BACKSPACE;
+        case 1: return TERMINAL_HOME;
+        case 5: return TERMINAL_END;
+        default: return ch >= 32 ? ch : 0;
+    }
 }
-#endif
+
+int terminal_read_key(void) {
+    if (input_state != INPUT_PLAIN && now_ms() - escape_started_ms > ESCAPE_TIMEOUT_MS)
+        input_state = INPUT_PLAIN;
+
+    struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
+    for (;;) {
+        int ready = poll(&input, 1, 0);
+        if (ready < 0) return errno == EINTR ? 0 : -1;
+        if (ready == 0) return 0;
+        if (!(input.revents & POLLIN)) return -1;
+
+        unsigned char ch;
+        ssize_t count = read(STDIN_FILENO, &ch, 1);
+        if (count < 0) return errno == EINTR || errno == EAGAIN ? 0 : -1;
+        if (count == 0) return -1;
+
+        int key = decode_key(ch);
+        if (key) return key;
+    }
+}

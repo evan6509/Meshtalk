@@ -171,46 +171,30 @@ static void app_cleanup(void) {
     crypto_cleanup();
 }
 
-static char* build_user_list(void) {
+static const char* build_user_list(int* user_count) {
     static char buf[(MAX_PEERS + 1) * (MAX_USERNAME_LEN + 1) + 1];
-    buf[0] = '\0';
     size_t pos = 0;
+    size_t mylen = strlen(g_username);
+    *user_count = 1;
 
     peer_lock();
-    for (int i = 0; ; i++) {
+    for (int i = 0; *user_count <= MAX_PEERS; i++) {
         peer_t* p = peer_get(i);
         if (!p) break;
         if (!p->connected) continue;
         size_t len = strlen(p->username);
-        if (pos + len + 2 > sizeof(buf)) break;
+        if (pos + len + mylen + 3 > sizeof(buf)) break;
         memcpy(buf + pos, p->username, len);
         pos += len;
         buf[pos++] = '\0';
+        (*user_count)++;
     }
     peer_unlock();
 
-    size_t mylen = strlen(g_username);
-    if (pos + mylen + 1 < sizeof(buf)) {
-        memcpy(buf + pos, g_username, mylen);
-        pos += mylen;
-        buf[pos++] = '\0';
-    }
-    buf[pos] = '\0';
+    memcpy(buf + pos, g_username, mylen + 1);
+    buf[pos + mylen + 1] = '\0';
 
     return buf;
-}
-
-/* Count connected peers (lock internally) */
-static int connected_peer_count(void) {
-    int c = 0;
-    peer_lock();
-    for (int i = 0; ; i++) {
-        peer_t* p = peer_get(i);
-        if (!p) break;
-        if (p->connected) c++;
-    }
-    peer_unlock();
-    return c;
 }
 
 static void init_local_message(message_t* msg, message_type_t type) {
@@ -578,10 +562,6 @@ static void process_command(const char* cmd) {
             message_cache_add(presence.msg_id);
             message_flood(&presence, NULL);
             tui_add_message(&g_tui, NULL, "Username changed");
-            char status[128];
-            snprintf(status, sizeof(status), "Username: %s | %d peers",
-                     g_username, connected_peer_count());
-            tui_set_status(&g_tui, status);
         } else {
             tui_add_message(&g_tui, NULL, "Invalid username");
         }
@@ -885,17 +865,13 @@ static int run_app(bool wiped) {
     bool started = connector_started && discovery_start() == 0;
     if (!started) g_running = false;
 
-    tui_set_status(&g_tui, "Meshtalk started");
     if (wiped) tui_add_message(&g_tui, NULL, "All data wiped. Restarted fresh.");
-    tui_add_message(&g_tui, NULL, "--- Meshtalk v1.0 ---");
-    tui_add_message(&g_tui, NULL, "Type /help for commands");
-    tui_add_message(&g_tui, NULL, "  /nick <name>  /join <room>  /msg <user> <text>");
-    tui_add_message(&g_tui, NULL, "  /create, /leave, /users, /history, /ping, /quit");
 
     uint64_t last_ping = now_ms();
     while (g_running && !g_interrupted) {
         char input[MAX_LINE_LEN];
         int n = tui_get_input(&g_tui, input, sizeof(input));
+        if (n < 0) break;
         if (n > 0) process_command(input);
         if (!g_running) break;
 
@@ -905,8 +881,11 @@ static int run_app(bool wiped) {
             free(e);
         }
 
-        char* users = build_user_list();
-        tui_update_users(&g_tui, users, connected_peer_count() + 1);
+        int user_count;
+        const char* users = build_user_list(&user_count);
+        const char* room = room_current();
+        tui_set_context(&g_tui, room, g_username, room_is_encrypted(room));
+        tui_update_users(&g_tui, users, user_count);
         tui_draw(&g_tui);
 
         uint64_t now = now_ms();
@@ -919,7 +898,10 @@ static int run_app(bool wiped) {
     }
 
     g_running = false;
-    tui_set_status(&g_tui, "Shutting down...");
+    if (started) {
+        tui_set_status(&g_tui, "Shutting down...");
+        tui_draw(&g_tui);
+    }
     discovery_cleanup();
     if (listener_started) pthread_join(g_listener_thread, NULL);
     if (connector_started) pthread_join(g_connector_thread, NULL);

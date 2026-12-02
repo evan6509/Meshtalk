@@ -15,6 +15,7 @@ void tui_cleanup(tui_t* tui);
 void tui_draw(tui_t* tui);
 void tui_add_message(tui_t* tui, const char* sender, const char* text);
 void tui_set_status(tui_t* tui, const char* status);
+void tui_set_context(tui_t* tui, const char* room, const char* username, bool encrypted);
 void tui_update_users(tui_t* tui, const char* users, int num_users);
 
 int  tui_get_input(tui_t* tui, char* buf, size_t size);

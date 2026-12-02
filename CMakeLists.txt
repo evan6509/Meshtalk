@@ -37,11 +37,6 @@ else()
     )
     set(PLATFORM_LIBS pthread m)
     set(TEST_LIBS pthread m)
-    find_package(Curses QUIET)
-    if(CURSES_FOUND)
-        set(PLATFORM_LIBS ${PLATFORM_LIBS} ${CURSES_LIBRARIES})
-        add_definitions(-DHAVE_NCURSES)
-    endif()
 endif()
 
 if(ENABLE_TLS)
@@ -69,6 +64,7 @@ endif()
 
 set(SOURCES
     src/main.c
+    src/tui/tui.c
     src/util/uuid.c
     src/util/json.c
     src/message/message.c
@@ -82,6 +78,7 @@ set(SOURCES
 
 set(HEADERS
     src/common.h
+    src/tui/terminal.h
     src/net/net.h
     src/util/uuid.h
     src/util/json.h

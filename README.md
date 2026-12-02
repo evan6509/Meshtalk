@@ -8,21 +8,20 @@ A fully decentralized peer-to-peer terminal chat application for LANs. No centra
 
 **Linux:**
 ```bash
-sudo apt install build-essential cmake libncurses-dev
-# or: sudo dnf install gcc cmake ncurses-devel
+sudo apt install build-essential cmake
+# or: sudo dnf install gcc cmake
 ```
 
 **macOS:**
 ```bash
 xcode-select --install          # compilers
 brew install cmake               # build system
-# ncurses is included with macOS
 ```
 
 **Windows (10/11):**
 - Install [Visual Studio 2022](https://visualstudio.microsoft.com/) with "Desktop development with C++"
 - Install [CMake](https://cmake.org/download/) (add to PATH)
-- PDCurses is optional (falls back to Console API)
+- Use a console with virtual terminal support, such as Windows Terminal.
 
 ### Build
 
@@ -65,6 +64,8 @@ Pre-built binaries for all platforms are on the [releases page](https://github.c
 ```
 
 **First run:** A unique node ID is generated and saved to `~/.meshtalk/meshtalk.json`. Your default username is "anonymous". Change it with `/nick yourname`.
+
+Run Meshtalk in an interactive terminal. Enter sends to the room shown in the prompt. Use the arrow keys, Home, and End to edit a line, or Page Up and Page Down to scroll through activity. Widen the terminal to show the online-user sidebar.
 
 **On a LAN:** Just launch the app on multiple machines. They will discover each other automatically within 5 seconds. No configuration needed.
 
@@ -135,7 +136,7 @@ build/tests/test_simulator   # 100 virtual nodes, 30s
 │                                              │
 │  ┌──────────┐  ┌──────────┐  ┌──────────┐   │
 │  │   TUI    │  │  Router  │  │  Rooms   │   │
-│  │ (ncurses)│  │ (dedup + │  │ (chat    │   │
+│  │  (ANSI)  │  │ (dedup + │  │ (chat    │   │
 │  │          │  │  flood)  │  │  rooms)  │   │
 │  └────┬─────┘  └────┬─────┘  └────┬─────┘   │
 │       │              │             │         │

@@ -1,154 +1,105 @@
-#include "tui.h"
-#include <string.h>
-#include <stdio.h>
-#include <stdlib.h>
+#include "terminal.h"
 
-#ifdef _WIN32
 #include <windows.h>
 
-typedef struct {
-    HANDLE h_stdin;
-    HANDLE h_stdout;
+static struct {
+    HANDLE input;
+    HANDLE output;
     DWORD input_mode;
     DWORD output_mode;
-    char input_buf[MAX_LINE_LEN];
-    size_t input_len;
-    int msg_count;
-    char msg_lines[256][512];
-} tui_priv_t;
+    UINT output_codepage;
+    int pending_key;
+    unsigned int repeats;
+} console;
 
-static void redraw_input(const tui_priv_t* p) {
-    CONSOLE_SCREEN_BUFFER_INFO info;
-    const char* visible = p->input_buf;
-    if (GetConsoleScreenBufferInfo(p->h_stdout, &info)) {
-        int width = info.srWindow.Right - info.srWindow.Left + 1;
-        size_t visible_len = width > 3 ? (size_t)(width - 3) : 0;
-        if (p->input_len > visible_len) visible += p->input_len - visible_len;
-    }
-    printf("\r\033[2K> %s", visible);
-    fflush(stdout);
-}
-
-int tui_init(tui_t* tui) {
-    tui_priv_t* p = (tui_priv_t*)calloc(1, sizeof(tui_priv_t));
-    if (!p) return -1;
-    p->h_stdin = GetStdHandle(STD_INPUT_HANDLE);
-    p->h_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
-
-    if (!GetConsoleMode(p->h_stdin, &p->input_mode) ||
-        !GetConsoleMode(p->h_stdout, &p->output_mode) ||
-        !SetConsoleMode(p->h_stdout, p->output_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
-        free(p);
-        return -1;
-    }
-    if (!SetConsoleMode(p->h_stdin, p->input_mode & ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT))) {
-        SetConsoleMode(p->h_stdout, p->output_mode);
-        free(p);
+int terminal_init(void) {
+    console.input = GetStdHandle(STD_INPUT_HANDLE);
+    console.output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!GetConsoleMode(console.input, &console.input_mode) ||
+        !GetConsoleMode(console.output, &console.output_mode) ||
+        !SetConsoleMode(console.output, console.output_mode |
+                        ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
         return -1;
     }
 
-    tui->priv = p;
-    tui->running = true;
-    printf("\033[2J\033[H");
-    printf("=== Meshtalk v1.0 ===\r\n");
-    printf("/help for commands\r\n\r\n");
-    redraw_input(p);
-
-    return 0;
-}
-
-void tui_cleanup(tui_t* tui) {
-    if (!tui || !tui->priv) return;
-    tui_priv_t* p = (tui_priv_t*)tui->priv;
-    printf("\033[2J\033[H");
-    fflush(stdout);
-    SetConsoleMode(p->h_stdin, p->input_mode);
-    SetConsoleMode(p->h_stdout, p->output_mode);
-    free(p);
-    tui->priv = NULL;
-}
-
-void tui_draw(tui_t* tui) { (void)tui; }
-
-void tui_add_message(tui_t* tui, const char* sender, const char* text) {
-    if (!tui || !tui->priv) return;
-    tui_priv_t* p = (tui_priv_t*)tui->priv;
-
-    if (p->msg_count < 256) {
-        if (sender && *sender)
-            snprintf(p->msg_lines[p->msg_count], sizeof(p->msg_lines[0]),
-                     "<%s> %s", sender, text ? text : "");
-        else
-            snprintf(p->msg_lines[p->msg_count], sizeof(p->msg_lines[0]),
-                     "%s", text ? text : "");
-        p->msg_count++;
-    }
-
-    printf("\r\033[2K");
-    if (sender && *sender) printf("<%s> ", sender);
-    printf("%s\r\n", text ? text : "");
-    redraw_input(p);
-}
-
-void tui_set_status(tui_t* tui, const char* status) {
-    if (!tui || !tui->priv) return;
-    printf("\r\033[2K[%s]\r\n", status ? status : "");
-    redraw_input((tui_priv_t*)tui->priv);
-}
-
-void tui_update_users(tui_t* tui, const char* users, int num_users) {
-    (void)tui;
-    (void)users;
-    (void)num_users;
-}
-
-int tui_get_input(tui_t* tui, char* buf, size_t size) {
-    if (!tui || !tui->priv) return -1;
-    tui_priv_t* p = (tui_priv_t*)tui->priv;
-
-    DWORD events = 0;
-    if (!GetNumberOfConsoleInputEvents(p->h_stdin, &events)) return 0;
-
-    bool changed = false;
-    for (DWORD i = 0; i < events; i++) {
-        INPUT_RECORD rec;
-        DWORD read_count;
-        if (!ReadConsoleInputA(p->h_stdin, &rec, 1, &read_count) || read_count != 1) break;
-        if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) continue;
-
-        const KEY_EVENT_RECORD* key = &rec.Event.KeyEvent;
-        if (key->wVirtualKeyCode == VK_RETURN) {
-            size_t len = p->input_len;
-            if (len > 0 && len < size) memcpy(buf, p->input_buf, len + 1);
-            p->input_len = 0;
-            p->input_buf[0] = '\0';
-            redraw_input(p);
-            return len > 0 && len < size ? (int)len : 0;
-        }
-        if (key->wVirtualKeyCode == VK_BACK) {
-            size_t remove = key->wRepeatCount < p->input_len ? key->wRepeatCount : p->input_len;
-            p->input_len -= remove;
-            changed = changed || remove > 0;
-        } else if (key->uChar.AsciiChar >= 32 && key->uChar.AsciiChar <= 126) {
-            size_t available = sizeof(p->input_buf) - p->input_len - 1;
-            size_t add = key->wRepeatCount < available ? key->wRepeatCount : available;
-            memset(p->input_buf + p->input_len, key->uChar.AsciiChar, add);
-            p->input_len += add;
-            changed = changed || add > 0;
-        }
-        p->input_buf[p->input_len] = '\0';
-    }
-    if (changed) redraw_input(p);
-    return 0;
-}
-
-#else
-/* Not Windows - stub */
-int tui_init(tui_t* tui) { (void)tui; return -1; }
-void tui_cleanup(tui_t* tui) { (void)tui; }
-void tui_draw(tui_t* tui) { (void)tui; }
-void tui_add_message(tui_t* tui, const char* s, const char* t) { (void)tui; (void)s; (void)t; }
-void tui_set_status(tui_t* tui, const char* s) { (void)tui; (void)s; }
-void tui_update_users(tui_t* tui, const char* u, int n) { (void)tui; (void)u; (void)n; }
-int tui_get_input(tui_t* tui, char* b, size_t s) { (void)tui; (void)b; (void)s; return -1; }
+    DWORD input_mode = console.input_mode & ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT);
+#ifdef ENABLE_VIRTUAL_TERMINAL_INPUT
+    input_mode &= ~ENABLE_VIRTUAL_TERMINAL_INPUT;
 #endif
+    if (!SetConsoleMode(console.input, input_mode)) {
+        SetConsoleMode(console.output, console.output_mode);
+        return -1;
+    }
+    console.output_codepage = GetConsoleOutputCP();
+    if (!console.output_codepage || !SetConsoleOutputCP(CP_UTF8)) {
+        SetConsoleMode(console.input, console.input_mode);
+        SetConsoleMode(console.output, console.output_mode);
+        return -1;
+    }
+    console.repeats = 0;
+    return 0;
+}
+
+void terminal_cleanup(void) {
+    SetConsoleMode(console.input, console.input_mode);
+    SetConsoleMode(console.output, console.output_mode);
+    SetConsoleOutputCP(console.output_codepage);
+}
+
+void terminal_size(int* width, int* height) {
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (GetConsoleScreenBufferInfo(console.output, &info)) {
+        *width = info.srWindow.Right - info.srWindow.Left + 1;
+        *height = info.srWindow.Bottom - info.srWindow.Top + 1;
+    } else {
+        *width = 80;
+        *height = 24;
+    }
+}
+
+static int console_key(const KEY_EVENT_RECORD* key) {
+    switch (key->wVirtualKeyCode) {
+        case VK_RETURN: return TERMINAL_ENTER;
+        case VK_BACK:   return TERMINAL_BACKSPACE;
+        case VK_DELETE: return TERMINAL_DELETE;
+        case VK_LEFT:   return TERMINAL_LEFT;
+        case VK_RIGHT:  return TERMINAL_RIGHT;
+        case VK_HOME:   return TERMINAL_HOME;
+        case VK_END:    return TERMINAL_END;
+        case VK_PRIOR:  return TERMINAL_PAGE_UP;
+        case VK_NEXT:   return TERMINAL_PAGE_DOWN;
+    }
+    WCHAR character = key->uChar.UnicodeChar;
+    switch (character) {
+        case L'\r':
+        case L'\n': return TERMINAL_ENTER;
+        case L'\b': return TERMINAL_BACKSPACE;
+        default:    return character >= 32 && character <= 126 ? character : 0;
+    }
+}
+
+int terminal_read_key(void) {
+    if (console.repeats > 0) {
+        console.repeats--;
+        return console.pending_key;
+    }
+
+    DWORD events;
+    if (!GetNumberOfConsoleInputEvents(console.input, &events)) return -1;
+    for (DWORD i = 0; i < events; i++) {
+        INPUT_RECORD record;
+        DWORD count;
+        if (!ReadConsoleInputW(console.input, &record, 1, &count)) return -1;
+        if (count == 0) return 0;
+        if (record.EventType != KEY_EVENT || !record.Event.KeyEvent.bKeyDown) continue;
+
+        const KEY_EVENT_RECORD* key = &record.Event.KeyEvent;
+        int value = console_key(key);
+        if (value == 0) continue;
+        console.pending_key = value;
+        console.repeats = key->wRepeatCount > 1 ? key->wRepeatCount - 1 : 0;
+        return value;
+    }
+
+    return 0;
+}

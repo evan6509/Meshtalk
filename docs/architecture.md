@@ -12,7 +12,7 @@ Meshtalk is a fully decentralized peer-to-peer terminal chat application. There 
 |                                                       |
 |  +------------------+  +---------------------------+  |
 |  |   Terminal UI    |  |     Event/Msg Queue       |  |
-|  |  (ncurses/Win32) |  |                           |  |
+|  |  (ANSI)          |  |                           |  |
 |  +--------+---------+  +------------+--------------+  |
 |           |                          |                 |
 |  +--------+---------+  +------------+--------------+  |
@@ -91,20 +91,10 @@ Manages chat rooms.
 
 ### 6. Terminal UI (`src/tui/`)
 
-Provides the user interface.
-
-- **POSIX:** ncurses-based split-panel layout
-- **Windows:** Console API-based interface
-
-Layout:
-```
-+---------------------------+
-| Messages           |Users |
-|                    |      |
-+---------------------------+
-| Input                     |
-+---------------------------+
-```
+The shared ANSI renderer displays activity, online users, and a fixed prompt for the
+active room. It keeps a scrollback of recent activity and hides the sidebar in narrow
+terminals. Platform adapters read keys, report window size, and restore terminal
+settings on exit.
 
 ### 7. Persistence (`src/persistence/`)
 
@@ -183,7 +173,5 @@ make
 | Platform  | Dependency       | Purpose        |
 |-----------|------------------|----------------|
 | All       | C17 compiler     | Compilation    |
-| Linux     | ncurses          | Terminal UI    |
-| macOS     | ncurses          | Terminal UI    |
 | Windows   | Windows SDK      | Sockets, Console |
 | Optional  | OpenSSL          | TLS encryption |
